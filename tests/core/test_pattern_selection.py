@@ -3,7 +3,15 @@
 
 import unittest
 
-from taremin_cloth.pattern.document import Document, NodeKind
+from taremin_cloth.pattern.document import (
+    Document,
+    EdgeRange,
+    Node,
+    NodeKind,
+    Path,
+    PathRole,
+    Seam,
+)
 from taremin_cloth.pattern.selection import HitTargetKind, hit_test
 from taremin_cloth.pattern.session import (
     SelectionState,
@@ -140,6 +148,66 @@ class TestPatternSelectionAndSession(unittest.TestCase):
         self.assertTrue(point_in_polygon((0.6, 0.55), poly_with_dup))
         self.assertFalse(point_in_polygon((0.1, 0.1), poly_with_dup))
         self.assertFalse(point_in_polygon((-1.0, -1.0), poly_with_dup))
+
+    def test_internal_path_wins_over_further_outer_edge(self):
+        """外周辺が許容距離内にあっても、内部線上のクリックではより近い INTERNAL_PATH が選ばれること."""
+        doc = Document.new()
+        p = doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.3), name="Rect")
+        int_path = Path(
+            id="int_1",
+            role=PathRole.INTERNAL,
+            nodes=[
+                Node(id="in0", position=(0.17, 0.10)),
+                Node(id="in1", position=(0.17, 0.22)),
+            ],
+            closed=False,
+        )
+        p.paths[int_path.id] = int_path
+
+        hit = hit_test(
+            doc,
+            (0.17, 0.16),
+            edge_threshold=0.045,
+            allowed_kinds={HitTargetKind.EDGE, HitTargetKind.INTERNAL_PATH},
+        )
+        self.assertIsNotNone(hit)
+        self.assertEqual(hit.kind, HitTargetKind.INTERNAL_PATH)
+        self.assertEqual(hit.path_id, int_path.id)
+
+    def test_edge_wins_over_coincident_seam_guideline(self):
+        """同一ピース縫合の端線が外周辺と重なっても辺真上は EDGE、中点ガイド線上は SEAM が選ばれること."""
+        doc = Document.new()
+        p = doc.add_rectangle_piece((0.0, 0.0), (0.18, 0.30), name="Sleeve")
+        outer = p.get_outer_path()
+        self.assertIsNotNone(outer)
+        n0, n1, n2, n3 = outer.nodes
+        doc.seams["s1"] = Seam(
+            id="s1",
+            a=EdgeRange(p.id, outer.id, n3.id, n0.id),
+            b=EdgeRange(p.id, outer.id, n1.id, n2.id),
+            reverse=True,
+        )
+
+        # 底辺 (n0->n1) と縫合端線 (w_a0 <-> match_b0) が y=0.0 で一致する中点 -> EDGE 優先
+        hit_edge = hit_test(
+            doc,
+            (0.09, 0.0),
+            edge_threshold=0.01,
+            allowed_kinds={HitTargetKind.EDGE, HitTargetKind.SEAM},
+        )
+        self.assertIsNotNone(hit_edge)
+        self.assertEqual(hit_edge.kind, HitTargetKind.EDGE)
+
+        # ピース中央の縫合中点ガイド線上 (0.09, 0.15) -> SEAM が選ばれること
+        hit_seam = hit_test(
+            doc,
+            (0.09, 0.15),
+            edge_threshold=0.01,
+            allowed_kinds={HitTargetKind.EDGE, HitTargetKind.SEAM, HitTargetKind.PIECE_BODY},
+        )
+        self.assertIsNotNone(hit_seam)
+        self.assertEqual(hit_seam.kind, HitTargetKind.SEAM)
+        self.assertEqual(hit_seam.seam_id, "s1")
 
 
 if __name__ == "__main__":

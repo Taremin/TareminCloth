@@ -3,6 +3,8 @@ taremin_cloth シミュレーション キャッシュ・状態管理モジュ�
 レストポーズ座標、トポロジーシグネチャ、シミュレータインスタンス等のグローバル状態を一元管理する。
 """
 
+from typing import Optional
+
 import bpy
 import numpy as np
 from ..utils import topology
@@ -17,6 +19,8 @@ _rest_positions = {}
 _prev_elastic_scales = {}
 # 伸縮グループの直前剛性倍率キャッシュ
 _prev_elastic_multipliers = {}
+# 伸縮グループの縫合完了待機解除済みキーキャッシュ (obj_name -> set[group_key])
+_elastic_wait_released = {}
 # 紐パーツの直前スケールキャッシュ（引き絞りの平滑化用）
 _prev_string_scales = {}
 # タイムライン再生用フレーム座標キャッシュ (obj_name -> { frame_num: np.ndarray })
@@ -39,8 +43,23 @@ _prev_attachment_pin_indices = {}
 _waypoint_managers = {}
 # 縫合クラスタマップキャッシュ (obj_name -> dict[int, list[int]])
 _seam_cluster_maps = {}
+# メッシュエッジ -> シミュレーションエッジ対応表キャッシュ (obj_name -> dict[int, int])
+_mesh_edge_to_sim_edge_maps = {}
 # 紐パーツランタイムデータキャッシュ (obj_name -> list[CurvePartRuntimeData])
 _curve_parts_runtime_cache = {}
+
+
+def get_mesh_edge_to_sim_edge_map(obj_name: str) -> Optional[dict[int, int]]:
+    """オブジェクトの mesh.edges インデックス -> sim_edge インデックス対応表を取得する"""
+    return _mesh_edge_to_sim_edge_maps.get(obj_name)
+
+
+def set_mesh_edge_to_sim_edge_map(obj_name: str, edge_map: Optional[dict[int, int]]):
+    """オブジェクトの mesh.edges インデックス -> sim_edge インデックス対応表を登録する"""
+    if edge_map is not None:
+        _mesh_edge_to_sim_edge_maps[obj_name] = edge_map
+    else:
+        _mesh_edge_to_sim_edge_maps.pop(obj_name, None)
 
 
 def get_curve_parts_runtime(obj_name: str) -> list:
@@ -259,7 +278,7 @@ def clear_attachment_pin_cache(*, obj_name=None):
 def clear_simulator_for_object(obj_name, *, clear_timeline=True):
     """特定オブジェクトに対応するシミュレータおよび関連キャッシュを破棄する"""
     global _simulators, _simulator_topology_signatures
-    global _prev_elastic_scales, _prev_elastic_multipliers, _prev_string_scales, _waypoint_managers, _seam_cluster_maps, _curve_parts_runtime_cache
+    global _prev_elastic_scales, _prev_elastic_multipliers, _prev_string_scales, _waypoint_managers, _seam_cluster_maps, _mesh_edge_to_sim_edge_maps, _curve_parts_runtime_cache
     entry = _simulators.pop(obj_name, None)
     _simulator_topology_signatures.pop(obj_name, None)
     had_sim = entry is not None
@@ -269,9 +288,11 @@ def clear_simulator_for_object(obj_name, *, clear_timeline=True):
         clear_collider_motion_cache(sim=sim)
     _prev_elastic_scales.pop(obj_name, None)
     _prev_elastic_multipliers.pop(obj_name, None)
+    _elastic_wait_released.pop(obj_name, None)
     _prev_string_scales.pop(obj_name, None)
     _waypoint_managers.pop(obj_name, None)
     _seam_cluster_maps.pop(obj_name, None)
+    _mesh_edge_to_sim_edge_maps.pop(obj_name, None)
     _curve_parts_runtime_cache.pop(obj_name, None)
     purge_applied_signature(obj_name)
     from .params import clear_wrinkle_signature_cache
@@ -291,8 +312,8 @@ def clear_simulators():
     from .collider import clear_collider_cache, clear_collider_motion_cache
     from .runner import restore_fast_playback
     global _simulators, _simulator_topology_signatures
-    global _prev_elastic_scales, _prev_elastic_multipliers, _prev_string_scales, _timeline_frame_cache, _timeline_curve_cache, _buffered_start_frames, _cloth_param_signatures
-    global _attachment_pin_indices_cache, _prev_attachment_pin_targets, _waypoint_managers, _seam_cluster_maps, _curve_parts_runtime_cache
+    global _prev_elastic_scales, _prev_elastic_multipliers, _elastic_wait_released, _prev_string_scales, _timeline_frame_cache, _timeline_curve_cache, _buffered_start_frames, _cloth_param_signatures
+    global _attachment_pin_indices_cache, _prev_attachment_pin_targets, _waypoint_managers, _seam_cluster_maps, _mesh_edge_to_sim_edge_maps, _curve_parts_runtime_cache
     restore_fast_playback()
     clear_collider_cache()
     clear_collider_motion_cache()
@@ -304,6 +325,7 @@ def clear_simulators():
     _simulator_topology_signatures.clear()
     _prev_elastic_scales.clear()
     _prev_elastic_multipliers.clear()
+    _elastic_wait_released.clear()
     _prev_string_scales.clear()
     _timeline_frame_cache.clear()
     _timeline_curve_cache.clear()
@@ -313,6 +335,7 @@ def clear_simulators():
     _waypoint_managers.clear()
     _curve_parts_runtime_cache.clear()
     _seam_cluster_maps.clear()
+    _mesh_edge_to_sim_edge_maps.clear()
     logger.debug(f"[Simulator] Cleared all {count} simulators and caches")
 
 
@@ -325,7 +348,16 @@ def get_cloth_params_signature(obj, *, scene=None):
     elastic_tuples = ()
     if hasattr(settings, "elastic_groups"):
         elastic_tuples = tuple(
-            (g.name, g.enabled, round(float(g.scale), 4), round(float(g.stiffness_multiplier), 4), str(g.edge_indices_str))
+            (
+                g.name,
+                g.enabled,
+                round(float(g.scale), 4),
+                round(float(g.stiffness_multiplier), 4),
+                round(float(getattr(g, "shrink_rate", 0.2)), 4),
+                round(float(getattr(g, "wait_sewing_closure", 0.0)), 4),
+                str(getattr(g, "pattern_source_id", "")),
+                str(g.edge_indices_str),
+            )
             for g in settings.elastic_groups
         )
 

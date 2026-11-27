@@ -738,6 +738,36 @@ mod tests {
     }
 
     #[test]
+    fn test_measure_sewing_closure_ratio_without_sewing_priority() {
+        let ctx = match get_test_context() {
+            Some(c) => c,
+            None => return,
+        };
+        let open_pos = vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]];
+        let closed_pos = vec![[0.0, 0.0, 0.0], [0.005, 0.0, 0.0]];
+        let edges: Vec<[u32; 2]> = vec![];
+
+        let mesh_sew = ClothMesh::from_raw(
+            &open_pos, &edges, None, None, Some(&[[0u32, 1u32]]),
+            None, None, 0, 0.005, 10000.0, 10.0, 5000.0, 0.0, 1.0, None, None,
+        );
+        let mut sim = GpuClothSimulator::new(ctx.clone(), mesh_sew);
+        assert!(!sim.sewing_priority_enabled);
+        assert_eq!(sim.measure_sewing_closure_ratio(&open_pos, None), 0.0);
+        assert_eq!(sim.sewing_closure_ratio(), 0.0);
+        assert_eq!(sim.measure_sewing_closure_ratio(&closed_pos, None), 1.0);
+        assert_eq!(sim.sewing_closure_ratio(), 1.0);
+
+        let mesh_empty = ClothMesh::from_raw(
+            &open_pos, &edges, None, None, None,
+            None, None, 0, 0.005, 10000.0, 10.0, 5000.0, 0.0, 1.0, None, None,
+        );
+        let mut sim_empty = GpuClothSimulator::new(ctx, mesh_empty);
+        assert_eq!(sim_empty.measure_sewing_closure_ratio(&open_pos, None), 1.0);
+        assert_eq!(sim_empty.sewing_closure_ratio(), 1.0);
+    }
+
+    #[test]
     fn test_sewing_priority_wrinkle_field_suppression() {
         let ctx = match get_test_context() {
             Some(c) => c,
@@ -2992,6 +3022,41 @@ mod tests {
         // リセットで 1.0 倍に戻ること
         sim.reset_edge_stiffness_multipliers();
         assert!((sim.get_edge_tension_compliance(0) - 0.0005).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_edge_stiffness_multipliers_tension_compression_policy() {
+        let ctx = match get_test_context() {
+            Some(c) => c,
+            None => return,
+        };
+        let positions = vec![[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [0.2, 0.0, 0.0]];
+        let edges = vec![[0, 1], [1, 2]];
+        let mesh = ClothMesh::from_raw(
+            &positions, &edges, None, None, None, None, None,
+            0, 0.005, 1000.0, 100.0, 500.0, 10.0, 1.0, None, None,
+        );
+        let mut sim = GpuClothSimulator::new(ctx, mesh);
+
+        // 初期: tension_comp=0.001, compression_comp=0.01
+        assert!((sim.get_edge_tension_compliance(0) - 0.001).abs() < 1e-6);
+        assert!((sim.get_edge_compression_compliance(0) - 0.01).abs() < 1e-6);
+
+        // mult < 1.0 (0.05倍): 引張・圧縮とも 20x コンプライアンス（柔らかい）
+        sim.set_edge_stiffness_multipliers(&[0], &[0.05]);
+        assert!((sim.get_edge_tension_compliance(0) - 0.02).abs() < 1e-5);
+        assert!((sim.get_edge_compression_compliance(0) - 0.2).abs() < 1e-4);
+
+        // mult > 1.0 (8.0倍): 引張のみ 1/8x、圧縮はベース 0.01 のまま硬直しないこと
+        sim.set_edge_stiffness_multipliers(&[0], &[8.0]);
+        assert!((sim.get_edge_tension_compliance(0) - 0.000125).abs() < 1e-6);
+        assert!((sim.get_edge_compression_compliance(0) - 0.01).abs() < 1e-6);
+
+        sim.set_gravity(0.0, 0.0, 0.0);
+        sim.step(1.0 / 60.0, 8);
+        let mut out_pos = vec![0.0f32; positions.len() * 3];
+        sim.get_positions_flat(&mut out_pos);
+        assert!(out_pos.iter().all(|v| v.is_finite()));
     }
 
     #[test]

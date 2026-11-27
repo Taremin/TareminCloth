@@ -30,6 +30,7 @@ class BoundarySegmentIR:
     base_segment_id: str = ""
     t_start: float = 0.0
     t_end: float = 1.0
+    path_id: str = ""
 
 
 @dataclass
@@ -39,6 +40,7 @@ class PatternContour2D:
     piece_name: str
     outer_segments: list[BoundarySegmentIR]
     internal_lines: list[np.ndarray] = field(default_factory=list)
+    internal_paths: list[tuple[str, bool, list[BoundarySegmentIR]]] = field(default_factory=list)
     target_edge_length: float = 0.015
     layer_id: int = 0
     arrangement_matrix: np.ndarray = field(
@@ -252,6 +254,50 @@ def sample_pattern_boundary_loop(
 
     boundary_loop_2d = np.array(loop_points, dtype=np.float32)
     return boundary_loop_2d, seg_vertex_map
+
+
+def sample_internal_path_constraints(
+    contour: PatternContour2D,
+) -> tuple[list[np.ndarray], dict[str, np.ndarray]]:
+    """internal_paths を target_subdivisions 等分し、CDT 拘束点列群とセグメント別サンプル座標辞書を返す."""
+    if not contour.internal_paths:
+        fallback = [
+            np.ascontiguousarray(line, dtype=np.float32)
+            for line in contour.internal_lines
+            if len(line) >= 2
+        ]
+        return fallback, {}
+
+    constraints: list[np.ndarray] = []
+    seg_sampled_pts: dict[str, np.ndarray] = {}
+
+    for _, closed, segments in contour.internal_paths:
+        if not segments:
+            continue
+        poly_pts: list[np.ndarray] = []
+        for k, seg in enumerate(segments):
+            n_sub = seg.target_subdivisions
+            if n_sub is None:
+                n_sub = max(1, int(round(seg.arc_length / max(1e-6, contour.target_edge_length))))
+            sampled_pts = _resample_polyline_2d(
+                seg.polyline_2d,
+                n_sub,
+                notch_ratios=seg.notch_ratios,
+            )
+            seg_sampled_pts[seg.segment_id] = sampled_pts
+            if len(sampled_pts) == 0:
+                continue
+            if k == 0:
+                poly_pts.extend(sampled_pts)
+            else:
+                poly_pts.extend(sampled_pts[1:])
+
+        if len(poly_pts) >= 2:
+            if closed and len(poly_pts) >= 3:
+                poly_pts[-1] = poly_pts[0]
+            constraints.append(np.ascontiguousarray(np.array(poly_pts, dtype=np.float32)))
+
+    return constraints, seg_sampled_pts
 
 
 def build_sewing_loose_edges(

@@ -427,6 +427,7 @@ class Placement:
     bone_angle_deg: float = 0.0
     surface_offset: float = 0.08
     pattern_up_angle_deg: float = 0.0
+    bone_tilt_deg: float = 0.0
 
     def copy_for_piece(self, piece_id: str, *, mirror_horizontal: bool = False) -> Placement:
         """配置パラメータを指定ピース向けに複製する（必要に応じ左右反転も適用）."""
@@ -441,6 +442,7 @@ class Placement:
                 bone_angle_deg=self.bone_angle_deg,
                 surface_offset=self.surface_offset,
                 pattern_up_angle_deg=self.pattern_up_angle_deg,
+                bone_tilt_deg=self.bone_tilt_deg,
             )
 
         from .placement import flip_bone_name_left_right
@@ -460,6 +462,7 @@ class Placement:
             bone_angle_deg=normalize_angle_deg(-self.bone_angle_deg),
             surface_offset=self.surface_offset,
             pattern_up_angle_deg=normalize_angle_deg(-self.pattern_up_angle_deg),
+            bone_tilt_deg=self.bone_tilt_deg,
         )
 
 
@@ -472,6 +475,20 @@ class ReferenceImage:
     opacity: float = 0.5
     visible: bool = True
     aspect_ratio: float = 1.0  # 幅に対する高さの比率 (height = width * aspect_ratio)
+
+
+@dataclass
+class ElasticBand:
+    """型紙エッジ範囲に基づく伸縮バンド（ウエスト・袖口・裾ゴム等）定義."""
+    id: str
+    name: str = "Elastic Band"
+    edge_ranges: list[EdgeRange] = field(default_factory=list)
+    scale: float = 0.85
+    stiffness_multiplier: float = 0.05
+    shrink_rate: float = 0.08
+    wait_sewing_closure: float = 0.85
+    enabled: bool = True
+    color: tuple[float, float, float, float] = (0.2, 0.7, 1.0, 1.0)
 
 
 
@@ -597,6 +614,95 @@ def extract_edge_chain_data(
     }
 
 
+def group_edge_ranges_by_path(
+    doc: "Document",
+    edge_ranges: list[EdgeRange],
+) -> Optional[list[tuple[Piece, Path, list[EdgeRange]]]]:
+    """EdgeRange群を(piece_id, path_id)ごとにグループ化し、各グループを連続チェーン順に整列して返す.
+
+    いずれかのピース/パスが存在しない場合や、同一パス内で不連続・枝分かれがある場合は None を返す。
+    """
+    if not edge_ranges:
+        return None
+
+    buckets: dict[tuple[str, str], list[EdgeRange]] = {}
+    order_keys: list[tuple[str, str]] = []
+    for er in edge_ranges:
+        key = (er.piece_id, er.path_id)
+        if key not in buckets:
+            buckets[key] = []
+            order_keys.append(key)
+        buckets[key].append(er)
+
+    grouped: list[tuple[Piece, Path, list[EdgeRange]]] = []
+    for pid, path_id in order_keys:
+        piece = doc.pieces.get(pid)
+        if not piece:
+            return None
+        path = piece.paths.get(path_id)
+        if not path:
+            return None
+        ordered = order_edge_chain(path, buckets[(pid, path_id)])
+        if not ordered:
+            return None
+        grouped.append((piece, path, ordered))
+
+    return grouped
+
+
+def extract_multi_piece_chain_data(
+    doc: "Document",
+    groups: list[tuple[Piece, Path, list[EdgeRange]]],
+) -> Optional[dict]:
+    """複数ピースに跨がるチェーン群を連結し、extract_edge_chain_data互換の単一チェーン辞書を合成する."""
+    if not groups:
+        return None
+
+    if len(groups) == 1:
+        piece, path, ordered = groups[0]
+        return extract_edge_chain_data(piece, path, chain_ranges=ordered)
+
+    group_datas: list[dict] = []
+    group_spans: list[float] = []
+    for piece, path, ordered in groups:
+        gd = extract_edge_chain_data(piece, path, chain_ranges=ordered)
+        if not gd:
+            return None
+        group_datas.append(gd)
+        g_chord = float(gd["chord_length"])
+        g_len = float(gd["total_length"])
+        g_span = g_chord if g_chord >= 1e-6 else max(g_len * 0.1, 1e-6)
+        group_spans.append(g_span)
+
+    total_chord = max(1e-9, sum(group_spans))
+    total_len = sum(float(gd["total_length"]) for gd in group_datas)
+
+    merged_segments: list[dict] = []
+    cum_chord = 0.0
+    for gd, g_span in zip(group_datas, group_spans):
+        off_c = cum_chord / total_chord
+        scale_c = g_span / total_chord
+        for seg in gd["segments"]:
+            remapped = tuple((off_c + a * scale_c, b * scale_c) for a, b in seg["controls_norm"])
+            merged_segments.append({
+                "controls_norm": remapped,
+                "length": seg["length"],
+                "node_start_kind": seg["node_start_kind"],
+                "node_end_kind": seg["node_end_kind"],
+            })
+        cum_chord += g_span
+
+    return {
+        "num_segments": len(merged_segments),
+        "total_length": total_len,
+        "chord_vector": (total_chord, 0.0),
+        "chord_length": total_chord,
+        "segments": merged_segments,
+        "w_start": group_datas[0]["w_start"],
+        "w_end": group_datas[-1]["w_end"],
+    }
+
+
 def replace_path_segment_chain(
     path: Path,
     start_node_id: str,
@@ -638,6 +744,7 @@ class Document:
     notches: dict[str, Notch] = field(default_factory=dict)
     anchors: dict[str, Anchor] = field(default_factory=dict)
     placements: dict[str, Placement] = field(default_factory=dict)
+    elastic_bands: dict[str, ElasticBand] = field(default_factory=dict)
     reference_image: Optional[ReferenceImage] = None
 
     @classmethod
@@ -665,6 +772,106 @@ class Document:
         if fallback_to_sym:
             return self._unique_piece_name(f"{name}_Sym")
         return name
+
+    def _unique_elastic_band_name(self, base_name: str) -> str:
+        """既存伸縮バンドと重複しない一意な名前を生成する."""
+        existing = {eb.name for eb in self.elastic_bands.values()}
+        if base_name not in existing:
+            return base_name
+        idx = 1
+        while f"{base_name}_{idx}" in existing:
+            idx += 1
+        return f"{base_name}_{idx}"
+
+    @staticmethod
+    def _edge_ranges_overlap(er_a: EdgeRange, er_b: EdgeRange) -> bool:  # audit: allow-positional
+        """2つの EdgeRange が同一セグメント上の重複区間を指しているか判定する."""
+        if er_a.piece_id != er_b.piece_id or er_a.path_id != er_b.path_id:
+            return False
+        if er_a.start_node_id == er_b.start_node_id and er_a.end_node_id == er_b.end_node_id:
+            a0, a1 = min(float(er_a.t0), float(er_a.t1)), max(float(er_a.t0), float(er_a.t1))
+            b0, b1 = min(float(er_b.t0), float(er_b.t1)), max(float(er_b.t0), float(er_b.t1))
+        elif er_a.start_node_id == er_b.end_node_id and er_a.end_node_id == er_b.start_node_id:
+            a0, a1 = min(float(er_a.t0), float(er_a.t1)), max(float(er_a.t0), float(er_a.t1))
+            b0 = 1.0 - max(float(er_b.t0), float(er_b.t1))
+            b1 = 1.0 - min(float(er_b.t0), float(er_b.t1))
+        else:
+            return False
+        return max(a0, b0) < min(a1, b1) - 1e-4
+
+    def find_elastic_band_for_edge(self, er: EdgeRange) -> Optional[ElasticBand]:
+        """指定された EdgeRange を含む既存の ElasticBand を返す."""
+        for eb in self.elastic_bands.values():
+            if any(self._edge_ranges_overlap(item, er) for item in eb.edge_ranges):
+                return eb
+        return None
+
+    def add_elastic_band(
+        self,
+        edge_ranges: list[EdgeRange],
+        *,
+        name: Optional[str] = None,
+        scale: float = 0.85,
+        stiffness_multiplier: float = 0.05,
+        shrink_rate: float = 0.08,
+        wait_sewing_closure: float = 0.85,
+        enabled: bool = True,
+        color: tuple[float, float, float, float] = (0.2, 0.7, 1.0, 1.0),
+    ) -> ElasticBand:
+        """新規 ElasticBand をドキュメントへ追加する."""
+        band_id = new_id()
+        base_name = name.strip() if name else f"Elastic_{len(self.elastic_bands) + 1}"
+        final_name = self._unique_elastic_band_name(base_name)
+        copied_ranges = [
+            EdgeRange(
+                piece_id=er.piece_id,
+                path_id=er.path_id,
+                start_node_id=er.start_node_id,
+                end_node_id=er.end_node_id,
+                t0=float(er.t0),
+                t1=float(er.t1),
+            )
+            for er in edge_ranges
+        ]
+        scale_f = float(scale)
+        stiff_f = float(stiffness_multiplier)
+        rate_f = float(shrink_rate)
+        wait_f = float(wait_sewing_closure)
+        if not math.isfinite(scale_f):
+            scale_f = 0.85
+        if not math.isfinite(stiff_f):
+            stiff_f = 0.05
+        if not math.isfinite(rate_f):
+            rate_f = 0.08
+        if not math.isfinite(wait_f):
+            wait_f = 0.85
+        band = ElasticBand(
+            id=band_id,
+            name=final_name,
+            edge_ranges=copied_ranges,
+            scale=max(0.05, min(5.0, scale_f)),
+            stiffness_multiplier=max(0.005, min(20.0, stiff_f)),
+            shrink_rate=max(0.005, min(1.0, rate_f)),
+            wait_sewing_closure=max(0.0, min(1.0, wait_f)),
+            enabled=bool(enabled),
+            color=color,
+        )
+        self.elastic_bands[band_id] = band
+        return band
+
+    def delete_elastic_band(self, band_id: str) -> bool:
+        """指定 ID の伸縮バンドを削除する."""
+        if band_id in self.elastic_bands:
+            del self.elastic_bands[band_id]
+            return True
+        return False
+
+    def remove_piece_references_from_elastic_bands(self, piece_id: str) -> None:
+        """指定ピースを参照する EdgeRange を伸縮バンドから取り除き、空になったバンドを削除する."""
+        for bid, eb in list(self.elastic_bands.items()):
+            eb.edge_ranges = [er for er in eb.edge_ranges if er.piece_id != piece_id]
+            if not eb.edge_ranges:
+                del self.elastic_bands[bid]
 
     def add_rectangle_piece(
         self,
@@ -1672,127 +1879,129 @@ class Document:
                     notch.segment_start_id = new_node.id
                     notch.t = max(0.001, min(0.999, (notch.t - t) / max(1e-4, 1.0 - t)))
 
-        # 縫合の再マッピング (外周パス時)
-        if path.role == PathRole.OUTER:
-            for seam in self.seams.values():
-                for side in ("a", "b"):
-                    chains = seam.effective_a() if side == "a" else seam.effective_b()
-                    new_chain: list[EdgeRange] = []
-                    modified = False
-                    for er in chains:
-                        if er.piece_id != piece_id or er.path_id != path_id:
-                            new_chain.append(er)
-                            continue
+        # 縫合・伸縮バンドの再マッピング
+        def _split_edge_range_list(chains: list[EdgeRange]) -> tuple[list[EdgeRange], bool]:
+            new_chain: list[EdgeRange] = []
+            modified = False
+            for er in chains:
+                if er.piece_id != piece_id or er.path_id != path_id:
+                    new_chain.append(er)
+                    continue
 
-                        # 順方向一致
-                        if er.start_node_id == orig_start_id and er.end_node_id == orig_end_id:
-                            p_t0 = max(0.0, min(1.0, float(er.t0)))
-                            p_t1 = max(0.0, min(1.0, float(er.t1)))
-                            is_rev = False
-                        # 逆方向一致
-                        elif er.start_node_id == orig_end_id and er.end_node_id == orig_start_id:
-                            p_t0 = 1.0 - max(0.0, min(1.0, float(er.t0)))
-                            p_t1 = 1.0 - max(0.0, min(1.0, float(er.t1)))
-                            is_rev = True
-                        else:
-                            new_chain.append(er)
-                            continue
+                if er.start_node_id == orig_start_id and er.end_node_id == orig_end_id:
+                    p_t0 = max(0.0, min(1.0, float(er.t0)))
+                    p_t1 = max(0.0, min(1.0, float(er.t1)))
+                    is_rev = False
+                elif er.start_node_id == orig_end_id and er.end_node_id == orig_start_id:
+                    p_t0 = 1.0 - max(0.0, min(1.0, float(er.t0)))
+                    p_t1 = 1.0 - max(0.0, min(1.0, float(er.t1)))
+                    is_rev = True
+                else:
+                    new_chain.append(er)
+                    continue
 
-                        modified = True
-                        min_p = min(p_t0, p_t1)
-                        max_p = max(p_t0, p_t1)
+                modified = True
+                min_p = min(p_t0, p_t1)
+                max_p = max(p_t0, p_t1)
 
-                        if max_p <= t + 1e-5:
-                            # 左区間内
-                            sub_t0 = p_t0 / t
-                            sub_t1 = p_t1 / t
-                            if not is_rev:
-                                new_chain.append(EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=orig_start_id,
-                                    end_node_id=new_node.id,
-                                    t0=max(0.0, min(1.0, sub_t0)),
-                                    t1=max(0.0, min(1.0, sub_t1)),
-                                ))
-                            else:
-                                new_chain.append(EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=new_node.id,
-                                    end_node_id=orig_start_id,
-                                    t0=max(0.0, min(1.0, 1.0 - sub_t0)),
-                                    t1=max(0.0, min(1.0, 1.0 - sub_t1)),
-                                ))
-                        elif min_p >= t - 1e-5:
-                            # 右区間内
-                            sub_t0 = (p_t0 - t) / (1.0 - t)
-                            sub_t1 = (p_t1 - t) / (1.0 - t)
-                            if not is_rev:
-                                new_chain.append(EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=new_node.id,
-                                    end_node_id=orig_end_id,
-                                    t0=max(0.0, min(1.0, sub_t0)),
-                                    t1=max(0.0, min(1.0, sub_t1)),
-                                ))
-                            else:
-                                new_chain.append(EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=orig_end_id,
-                                    end_node_id=new_node.id,
-                                    t0=max(0.0, min(1.0, 1.0 - sub_t0)),
-                                    t1=max(0.0, min(1.0, 1.0 - sub_t1)),
-                                ))
-                        else:
-                            # t をまたぐ場合: 2つの区間に分割して展開
-                            if p_t0 < p_t1:
-                                # 順走
-                                er_left = EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=orig_start_id,
-                                    end_node_id=new_node.id,
-                                    t0=max(0.0, min(1.0, p_t0 / t)),
-                                    t1=1.0,
-                                )
-                                er_right = EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=new_node.id,
-                                    end_node_id=orig_end_id,
-                                    t0=0.0,
-                                    t1=max(0.0, min(1.0, (p_t1 - t) / (1.0 - t))),
-                                )
-                                new_chain.extend([er_left, er_right])
-                            else:
-                                # 逆走
-                                er_right = EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=new_node.id,
-                                    end_node_id=orig_end_id,
-                                    t0=(p_t0 - t) / (1.0 - t),
-                                    t1=0.0,
-                                )
-                                er_left = EdgeRange(
-                                    piece_id=piece_id,
-                                    path_id=path_id,
-                                    start_node_id=orig_start_id,
-                                    end_node_id=new_node.id,
-                                    t0=1.0,
-                                    t1=p_t1 / t,
-                                )
-                                new_chain.extend([er_right, er_left])
+                if max_p <= t + 1e-5:
+                    sub_t0 = p_t0 / t
+                    sub_t1 = p_t1 / t
+                    if not is_rev:
+                        new_chain.append(EdgeRange(
+                            piece_id=piece_id,
+                            path_id=path_id,
+                            start_node_id=orig_start_id,
+                            end_node_id=new_node.id,
+                            t0=max(0.0, min(1.0, sub_t0)),
+                            t1=max(0.0, min(1.0, sub_t1)),
+                        ))
+                    else:
+                        new_chain.append(EdgeRange(
+                            piece_id=piece_id,
+                            path_id=path_id,
+                            start_node_id=new_node.id,
+                            end_node_id=orig_start_id,
+                            t0=max(0.0, min(1.0, 1.0 - sub_t0)),
+                            t1=max(0.0, min(1.0, 1.0 - sub_t1)),
+                        ))
+                elif min_p >= t - 1e-5:
+                    sub_t0 = (p_t0 - t) / (1.0 - t)
+                    sub_t1 = (p_t1 - t) / (1.0 - t)
+                    if not is_rev:
+                        new_chain.append(EdgeRange(
+                            piece_id=piece_id,
+                            path_id=path_id,
+                            start_node_id=new_node.id,
+                            end_node_id=orig_end_id,
+                            t0=max(0.0, min(1.0, sub_t0)),
+                            t1=max(0.0, min(1.0, sub_t1)),
+                        ))
+                    else:
+                        new_chain.append(EdgeRange(
+                            piece_id=piece_id,
+                            path_id=path_id,
+                            start_node_id=orig_end_id,
+                            end_node_id=new_node.id,
+                            t0=max(0.0, min(1.0, 1.0 - sub_t0)),
+                            t1=max(0.0, min(1.0, 1.0 - sub_t1)),
+                        ))
+                else:
+                    if p_t0 < p_t1:
+                        new_chain.extend([
+                            EdgeRange(
+                                piece_id=piece_id,
+                                path_id=path_id,
+                                start_node_id=orig_start_id,
+                                end_node_id=new_node.id,
+                                t0=max(0.0, min(1.0, p_t0 / t)),
+                                t1=1.0,
+                            ),
+                            EdgeRange(
+                                piece_id=piece_id,
+                                path_id=path_id,
+                                start_node_id=new_node.id,
+                                end_node_id=orig_end_id,
+                                t0=0.0,
+                                t1=max(0.0, min(1.0, (p_t1 - t) / (1.0 - t))),
+                            ),
+                        ])
+                    else:
+                        new_chain.extend([
+                            EdgeRange(
+                                piece_id=piece_id,
+                                path_id=path_id,
+                                start_node_id=new_node.id,
+                                end_node_id=orig_end_id,
+                                t0=max(0.0, min(1.0, (p_t0 - t) / (1.0 - t))),
+                                t1=0.0,
+                            ),
+                            EdgeRange(
+                                piece_id=piece_id,
+                                path_id=path_id,
+                                start_node_id=orig_start_id,
+                                end_node_id=new_node.id,
+                                t0=1.0,
+                                t1=max(0.0, min(1.0, p_t1 / t)),
+                            ),
+                        ])
+            return new_chain, modified
 
-                    if modified:
-                        if side == "a":
-                            seam.chain_a = new_chain
-                        else:
-                            seam.chain_b = new_chain
-                        seam.sync_primary_from_chains()
+        for seam in self.seams.values():
+            for side in ("a", "b"):
+                chains = seam.effective_a() if side == "a" else seam.effective_b()
+                new_chain, modified = _split_edge_range_list(chains)
+                if modified:
+                    if side == "a":
+                        seam.chain_a = new_chain
+                    else:
+                        seam.chain_b = new_chain
+                    seam.sync_primary_from_chains()
+
+        for eb in self.elastic_bands.values():
+            new_ranges, modified = _split_edge_range_list(eb.edge_ranges)
+            if modified:
+                eb.edge_ranges = new_ranges
 
         return new_node
 
@@ -1968,6 +2177,33 @@ class Document:
                     shrink=seam.shrink,
                     routing=seam.routing,
                     waypoints=[Waypoint(id=new_id(), position_3d=wp.position_3d) for wp in seam.waypoints],
+                )
+
+        # ピース内自己完結 ElasticBand 複製
+        for eb in list(self.elastic_bands.values()):
+            if eb.edge_ranges and all(er.piece_id == piece_id for er in eb.edge_ranges):
+                new_bid = new_id()
+                new_ranges = [
+                    EdgeRange(
+                        piece_id=new_pid,
+                        path_id=path_map.get(er.path_id, er.path_id),
+                        start_node_id=node_map.get(er.start_node_id, er.start_node_id),
+                        end_node_id=node_map.get(er.end_node_id, er.end_node_id),
+                        t0=er.t0,
+                        t1=er.t1,
+                    )
+                    for er in eb.edge_ranges
+                ]
+                self.elastic_bands[new_bid] = ElasticBand(
+                    id=new_bid,
+                    name=self._unique_elastic_band_name(eb.name),
+                    edge_ranges=new_ranges,
+                    scale=eb.scale,
+                    stiffness_multiplier=eb.stiffness_multiplier,
+                    shrink_rate=eb.shrink_rate,
+                    wait_sewing_closure=eb.wait_sewing_closure,
+                    enabled=eb.enabled,
+                    color=tuple(eb.color),
                 )
 
         # Placement 複製
@@ -2222,6 +2458,7 @@ class Document:
             wy = pt[1] - p_a[1]
             return abs(wx * nx + wy * ny)
 
+        internal_path_mirror_map: dict[str, tuple[str, bool, dict[str, str]]] = {}
         for p in list(piece.paths.values()):
             if p.id == outer.id:
                 continue
@@ -2229,10 +2466,13 @@ class Document:
             if avg_d > 0.001:
                 mir_pid = new_id()
                 mir_nodes: list[Node] = []
+                mir_node_map: dict[str, str] = {}
                 if p.closed:
                     for nd in reversed(p.nodes):
+                        m_nid = new_id()
+                        mir_node_map[nd.id] = m_nid
                         mir_nodes.append(Node(
-                            id=new_id(),
+                            id=m_nid,
                             position=reflect_point(nd.position),
                             kind=nd.kind,
                             in_handle=reflect_vec(nd.out_handle),
@@ -2240,14 +2480,80 @@ class Document:
                         ))
                 else:
                     for nd in p.nodes:
+                        m_nid = new_id()
+                        mir_node_map[nd.id] = m_nid
                         mir_nodes.append(Node(
-                            id=new_id(),
+                            id=m_nid,
                             position=reflect_point(nd.position),
                             kind=nd.kind,
                             in_handle=reflect_vec(nd.in_handle),
                             out_handle=reflect_vec(nd.out_handle),
                         ))
                 piece.paths[mir_pid] = Path(id=mir_pid, role=p.role, nodes=mir_nodes, closed=p.closed)
+                internal_path_mirror_map[p.id] = (mir_pid, p.closed, mir_node_map)
+
+        # わ展開に伴う ElasticBand の再マッピング・対称展開・対称軸上辺の除去
+        orig_node_idx_by_id = {nd.id: idx for idx, nd in enumerate(nodes)}
+        for bid, eb in list(self.elastic_bands.items()):
+            new_eb_ranges: list[EdgeRange] = []
+            for er in eb.edge_ranges:
+                if er.piece_id != piece.id:
+                    new_eb_ranges.append(er)
+                    continue
+                if er.path_id == outer.id:
+                    if (er.start_node_id == nodes[i0].id and er.end_node_id == nodes[i1].id) or (
+                        er.start_node_id == nodes[i1].id and er.end_node_id == nodes[i0].id
+                    ):
+                        continue
+                    s_idx = orig_node_idx_by_id.get(er.start_node_id)
+                    e_idx = orig_node_idx_by_id.get(er.end_node_id)
+                    if s_idx is not None and e_idx is not None:
+                        if s_idx in orig_idx_to_new_id and e_idx in orig_idx_to_new_id:
+                            new_eb_ranges.append(EdgeRange(
+                                piece_id=er.piece_id,
+                                path_id=er.path_id,
+                                start_node_id=orig_idx_to_new_id[s_idx],
+                                end_node_id=orig_idx_to_new_id[e_idx],
+                                t0=er.t0,
+                                t1=er.t1,
+                            ))
+                        if s_idx in mirror_idx_to_new_id and e_idx in mirror_idx_to_new_id:
+                            new_eb_ranges.append(EdgeRange(
+                                piece_id=er.piece_id,
+                                path_id=er.path_id,
+                                start_node_id=mirror_idx_to_new_id[e_idx],
+                                end_node_id=mirror_idx_to_new_id[s_idx],
+                                t0=1.0 - float(er.t1),
+                                t1=1.0 - float(er.t0),
+                            ))
+                else:
+                    new_eb_ranges.append(er)
+                    mir_info = internal_path_mirror_map.get(er.path_id)
+                    if mir_info is not None:
+                        mir_pid, mir_closed, mir_node_map = mir_info
+                        if er.start_node_id in mir_node_map and er.end_node_id in mir_node_map:
+                            if mir_closed:
+                                new_eb_ranges.append(EdgeRange(
+                                    piece_id=er.piece_id,
+                                    path_id=mir_pid,
+                                    start_node_id=mir_node_map[er.end_node_id],
+                                    end_node_id=mir_node_map[er.start_node_id],
+                                    t0=1.0 - float(er.t1),
+                                    t1=1.0 - float(er.t0),
+                                ))
+                            else:
+                                new_eb_ranges.append(EdgeRange(
+                                    piece_id=er.piece_id,
+                                    path_id=mir_pid,
+                                    start_node_id=mir_node_map[er.start_node_id],
+                                    end_node_id=mir_node_map[er.end_node_id],
+                                    t0=er.t0,
+                                    t1=er.t1,
+                                ))
+            if new_eb_ranges:
+                eb.edge_ranges = new_eb_ranges
+            else:
+                del self.elastic_bands[bid]
 
         for a in list(self.anchors.values()):
             if a.piece_id == piece.id and dist_to_axis(a.position) > 0.001:
@@ -2453,6 +2759,44 @@ class Document:
                     waypoints=[Waypoint(id=new_id(), position_3d=wp.position_3d) for wp in seam.waypoints],
                 )
 
+        # ピース内自己完結 ElasticBand の鏡像複製
+        for eb in list(self.elastic_bands.values()):
+            if eb.edge_ranges and all(er.piece_id == piece.id for er in eb.edge_ranges):
+                new_eb_ranges: list[EdgeRange] = []
+                for er in eb.edge_ranges:
+                    orig_p = piece.paths.get(er.path_id)
+                    new_path_id = path_map.get(er.path_id, er.path_id)
+                    if orig_p and orig_p.closed:
+                        new_eb_ranges.append(EdgeRange(
+                            piece_id=new_pid,
+                            path_id=new_path_id,
+                            start_node_id=node_map.get(er.end_node_id, er.end_node_id),
+                            end_node_id=node_map.get(er.start_node_id, er.start_node_id),
+                            t0=1.0 - float(er.t1),
+                            t1=1.0 - float(er.t0),
+                        ))
+                    else:
+                        new_eb_ranges.append(EdgeRange(
+                            piece_id=new_pid,
+                            path_id=new_path_id,
+                            start_node_id=node_map.get(er.start_node_id, er.start_node_id),
+                            end_node_id=node_map.get(er.end_node_id, er.end_node_id),
+                            t0=float(er.t0),
+                            t1=float(er.t1),
+                        ))
+                new_bid = new_id()
+                self.elastic_bands[new_bid] = ElasticBand(
+                    id=new_bid,
+                    name=self._unique_elastic_band_name(eb.name),
+                    edge_ranges=new_eb_ranges,
+                    scale=eb.scale,
+                    stiffness_multiplier=eb.stiffness_multiplier,
+                    shrink_rate=eb.shrink_rate,
+                    wait_sewing_closure=eb.wait_sewing_closure,
+                    enabled=eb.enabled,
+                    color=tuple(eb.color),
+                )
+
         if piece.id in self.placements:
             self.placements[new_pid] = self.placements[piece.id].copy_for_piece(
                 new_pid,
@@ -2627,6 +2971,10 @@ class Document:
             new_intermediate_nodes.append(new_node)
 
         before_node_ids = {nd.id for nd in dst_path.nodes}
+        replaced_seg_keys = {
+            frozenset({er.start_node_id, er.end_node_id})
+            for er in ordered_dst
+        }
 
         # パストポロジーを置換
         if not replace_path_segment_chain(
@@ -2707,6 +3055,39 @@ class Document:
             )
             new_edge_ranges.append(er)
 
+        # 形状一致で置換された範囲・除去ノードを参照する ElasticBand を追従更新する
+        for bid, eb in list(self.elastic_bands.items()):
+            updated_ranges: list[EdgeRange] = []
+            inserted = False
+            touched = False
+            for er in eb.edge_ranges:
+                if er.piece_id == dst_piece.id and er.path_id == dst_path.id and (
+                    frozenset({er.start_node_id, er.end_node_id}) in replaced_seg_keys
+                    or er.start_node_id in removed_node_ids
+                    or er.end_node_id in removed_node_ids
+                ):
+                    touched = True
+                    if not inserted:
+                        updated_ranges.extend(
+                            EdgeRange(
+                                piece_id=ner.piece_id,
+                                path_id=ner.path_id,
+                                start_node_id=ner.start_node_id,
+                                end_node_id=ner.end_node_id,
+                                t0=ner.t0,
+                                t1=ner.t1,
+                            )
+                            for ner in new_edge_ranges
+                        )
+                        inserted = True
+                else:
+                    updated_ranges.append(er)
+            if touched:
+                if updated_ranges:
+                    eb.edge_ranges = updated_ranges
+                else:
+                    del self.elastic_bands[bid]
+
         return new_edge_ranges
 
     def match_seam_shape_and_length(
@@ -2737,38 +3118,82 @@ class Document:
             eff_src = b_ranges
             eff_dst = a_ranges
 
-        src_er = eff_src[0]
-        dst_er = eff_dst[0]
-        src_piece = self.pieces.get(src_er.piece_id)
-        dst_piece = self.pieces.get(dst_er.piece_id)
-        if not src_piece or not dst_piece:
-            return False
-        src_path = src_piece.paths.get(src_er.path_id)
-        dst_path = dst_piece.paths.get(dst_er.path_id)
-        if not src_path or not dst_path:
+        src_groups = group_edge_ranges_by_path(self, eff_src)
+        dst_groups = group_edge_ranges_by_path(self, eff_dst)
+        if not src_groups or not dst_groups:
             return False
 
-        ordered_src = order_edge_chain(src_path, eff_src)
-        ordered_dst = order_edge_chain(dst_path, eff_dst)
-        if not ordered_src or not ordered_dst:
-            return False
-
-        src_chain_data = extract_edge_chain_data(src_piece, src_path, chain_ranges=ordered_src)
+        src_chain_data = extract_multi_piece_chain_data(self, src_groups)
         if not src_chain_data:
             return False
 
-        total_src_len = src_chain_data["total_length"]
+        total_src_len = float(src_chain_data["total_length"])
         total_ease_m = (total_src_len * ease_value) if ease_is_ratio else ease_value
 
-        new_dst_ranges = self.match_edge_chain_shape(
-            ordered_dst,
-            src_chain_data,
-            mode=mode,
-            reverse=seam.reverse,
-            flip_curvature=flip_curvature,
-            apply_endpoint_offset=apply_endpoint_offset,
-            ease_offset=total_ease_m,
-        )
+        if len(dst_groups) == 1:
+            d_piece, d_path, ordered_dst = dst_groups[0]
+            # 複数ピース跨ぎ鎖から、既に袖山頂など固有シルエットを持つ複数辺チェーンへ合わせる場合は
+            # 合成直線の形状転写で中間頂点を潰さず、ターゲット自身のシルエットを保って全長を一致させる
+            if len(src_groups) > 1 and len(ordered_dst) >= 2:
+                d_data = extract_edge_chain_data(d_piece, d_path, chain_ranges=ordered_dst)
+                if not d_data:
+                    return False
+                d_len = float(d_data["total_length"])
+                goal_len = max(0.001, total_src_len + total_ease_m)
+                new_dst_ranges = self.match_edge_chain_shape(
+                    ordered_dst,
+                    d_data,
+                    mode=mode,
+                    reverse=False,
+                    flip_curvature=False,
+                    apply_endpoint_offset=False,
+                    ease_offset=goal_len - d_len,
+                )
+            else:
+                new_dst_ranges = self.match_edge_chain_shape(
+                    ordered_dst,
+                    src_chain_data,
+                    mode=mode,
+                    reverse=seam.reverse,
+                    flip_curvature=flip_curvature,
+                    apply_endpoint_offset=apply_endpoint_offset,
+                    ease_offset=total_ease_m,
+                )
+        else:
+            # 対象側が複数ピースに跨がる場合は、途中失敗で部分破損しないよう原子的にロールバック可能にする
+            snapshot = self.clone()
+            dst_cur_datas: list[dict] = []
+            for d_piece, d_path, d_ordered in dst_groups:
+                d_data = extract_edge_chain_data(d_piece, d_path, chain_ranges=d_ordered)
+                if not d_data:
+                    return False
+                dst_cur_datas.append(d_data)
+
+            total_dst_cur_len = max(1e-6, sum(float(d["total_length"]) for d in dst_cur_datas))
+            goal_total_len = max(0.001 * len(dst_groups), total_src_len + total_ease_m)
+            combined_ranges: list[EdgeRange] = []
+            for (_, _, d_ordered), d_data in zip(dst_groups, dst_cur_datas):
+                d_len = float(d_data["total_length"])
+                group_goal_len = goal_total_len * (d_len / total_dst_cur_len)
+                updated = self.match_edge_chain_shape(
+                    d_ordered,
+                    d_data,
+                    mode=mode,
+                    reverse=False,
+                    flip_curvature=False,
+                    apply_endpoint_offset=False,
+                    ease_offset=group_goal_len - d_len,
+                )
+                if not updated:
+                    self.pieces = snapshot.pieces
+                    self.notches = snapshot.notches
+                    self.seams = snapshot.seams
+                    self.elastic_bands = snapshot.elastic_bands
+                    self.placements = snapshot.placements
+                    self.anchors = snapshot.anchors
+                    return False
+                combined_ranges.extend(updated)
+            new_dst_ranges = combined_ranges
 
         if new_dst_ranges:
             if source_side == "A":
@@ -2958,6 +3383,47 @@ class Document:
                 bone_angle_deg=normalize_angle_deg(float(pldata.get("bone_angle_deg", 0.0))),
                 surface_offset=float(pldata.get("surface_offset", 0.08)),
                 pattern_up_angle_deg=normalize_angle_deg(float(pldata.get("pattern_up_angle_deg", 0.0))),
+                bone_tilt_deg=normalize_angle_deg(float(pldata.get("bone_tilt_deg", 0.0))),
+            )
+
+        # elastic_bands
+        raw_bands = data.get("elastic_bands", {})
+        for bid, bdata in raw_bands.items():
+            band_ranges = [
+                EdgeRange(
+                    piece_id=ed["piece_id"],
+                    path_id=ed["path_id"],
+                    start_node_id=ed["start_node_id"],
+                    end_node_id=ed["end_node_id"],
+                    t0=float(ed.get("t0", 0.0)),
+                    t1=float(ed.get("t1", 1.0)),
+                )
+                for ed in bdata.get("edge_ranges", [])
+            ]
+            raw_col = tuple(float(c) for c in bdata.get("color", (0.2, 0.7, 1.0, 1.0)))
+            color_4 = (
+                raw_col[0] if len(raw_col) > 0 else 0.2,
+                raw_col[1] if len(raw_col) > 1 else 0.7,
+                raw_col[2] if len(raw_col) > 2 else 1.0,
+                raw_col[3] if len(raw_col) > 3 else 1.0,
+            )
+            def _finite_float(raw_v: Any, default_v: float) -> float:
+                try:
+                    fv = float(raw_v)
+                    return fv if math.isfinite(fv) else default_v
+                except (TypeError, ValueError):
+                    return default_v
+
+            doc.elastic_bands[bid] = ElasticBand(
+                id=bid,
+                name=str(bdata.get("name", "Elastic Band")),
+                edge_ranges=band_ranges,
+                scale=max(0.05, min(5.0, _finite_float(bdata.get("scale", 0.85), 0.85))),
+                stiffness_multiplier=max(0.005, min(20.0, _finite_float(bdata.get("stiffness_multiplier", 0.05), 0.05))),
+                shrink_rate=max(0.005, min(1.0, _finite_float(bdata.get("shrink_rate", 0.08), 0.08))),
+                wait_sewing_closure=max(0.0, min(1.0, _finite_float(bdata.get("wait_sewing_closure", 0.85), 0.85))),
+                enabled=bool(bdata.get("enabled", True)),
+                color=color_4,
             )
 
         # reference_image

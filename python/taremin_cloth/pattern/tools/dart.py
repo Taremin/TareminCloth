@@ -10,9 +10,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Optional
 
 from ..document import EdgeRange, Node, NodeKind, Piece, Seam
-from ..geometry import arc_length_at_t, build_arc_table, point_at_arc_length
+from ..geometry import arc_length_at_t, build_arc_table, point_at_arc_length, split_cubic_bezier
 from ..ids import new_id
 from ..selection import HitTargetKind, hit_test
+from ..units import format_cm, m_to_cm
+from ...i18n import trans
 from .base import BaseTool
 
 if TYPE_CHECKING:
@@ -24,8 +26,9 @@ class DartTool(BaseTool):
 
     name: str = "DART"
 
-    def __init__(self, *, default_width: float = 0.02) -> None:
-        self.default_width = default_width
+    def __init__(self, *, default_width: Optional[float] = None) -> None:
+        self._custom_width_pending: bool = default_width is not None
+        self.default_width = 0.02 if default_width is None else max(0.002, min(0.30, float(default_width)))
         self.step: int = 0  # 0: 外周クリック待ち, 1: 先端(Apex)クリック待ち
         self.target_piece_id: Optional[str] = None
         self.target_seg_start_id: Optional[str] = None
@@ -105,9 +108,52 @@ class DartTool(BaseTool):
     def on_mouse_up(self, controller: EditorController, event: EditorEvent) -> bool:
         return False
 
+    def _resolve_width(self, controller: EditorController) -> float:
+        """有効なダーツ開口幅 (m) を [0.002, 0.30] の範囲にクランプして返す."""
+        if self._custom_width_pending:
+            w = max(0.002, min(0.30, float(self.default_width)))
+            self._custom_width_pending = False
+            if hasattr(controller, "set_dart_width"):
+                controller.set_dart_width(w)
+            else:
+                controller.dart_width = w
+            self.default_width = w
+            return w
+        raw_w = float(getattr(controller, "dart_width", self.default_width))
+        w = max(0.002, min(0.30, raw_w))
+        self.default_width = w
+        return w
+
     def on_key_press(self, controller: EditorController, event: EditorEvent) -> bool:
-        if event.key.upper() == "ESCAPE":
+        k = event.key.upper()
+        if k == "ESCAPE":
             self.cancel(controller)
+            return True
+        if k in ("LEFT_BRACKET", "MINUS", "NUMPAD_MINUS"):
+            new_w = max(0.002, round(self._resolve_width(controller) - 0.005, 6))
+            if hasattr(controller, "set_dart_width"):
+                controller.set_dart_width(new_w)
+            else:
+                controller.dart_width = new_w
+            self.default_width = new_w
+            controller.status_message = f"{trans('Dart Width')}: {format_cm(new_w)}"
+            controller.is_dirty = True
+            return True
+        if k in ("RIGHT_BRACKET", "EQUAL", "PLUS", "NUMPAD_PLUS"):
+            new_w = min(0.30, round(self._resolve_width(controller) + 0.005, 6))
+            if hasattr(controller, "set_dart_width"):
+                controller.set_dart_width(new_w)
+            else:
+                controller.dart_width = new_w
+            self.default_width = new_w
+            controller.status_message = f"{trans('Dart Width')}: {format_cm(new_w)}"
+            controller.is_dirty = True
+            return True
+        if k == "W":
+            cur_w = self._resolve_width(controller)
+            controller.editing_field = "dart_width"
+            controller.editing_buffer = f"{m_to_cm(cur_w):.1f}"
+            controller.is_dirty = True
             return True
         return False
 
@@ -144,20 +190,66 @@ class DartTool(BaseTool):
         ctrls = outer.get_segment_controls(seg_idx)
         table = build_arc_table(*ctrls, steps=64)
         total_len = table.total_length
+        if total_len < 0.004:
+            return False
 
-        # 基準弧長と開口幅に基づく曲線上の位置計算
+        # 基準弧長と開口幅に基づく曲線上の位置計算（端点付近では開口幅が潰れないよう範囲内にシフト）
+        w = max(0.002, min(total_len * 0.98, self._resolve_width(controller)))
+        half_w = 0.5 * w
         s_center = max(0.0, min(total_len, arc_length_at_t(table, self.edge_t)))
-        w = max(0.005, self.default_width)
-        s1 = max(0.001 * total_len, s_center - w * 0.5)
-        s2 = min(0.999 * total_len, s_center + w * 0.5)
+        s_min = 0.001 * total_len + half_w
+        s_max = 0.999 * total_len - half_w
+        if s_min <= s_max:
+            s_center = max(s_min, min(s_max, s_center))
+        s1 = max(0.001 * total_len, s_center - half_w)
+        s2 = min(0.999 * total_len, s_center + half_w)
+        if s2 - s1 < 1e-3:
+            return False
 
         p_left, t_left = point_at_arc_length(table, s1)
         p_right, t_right = point_at_arc_length(table, s2)
+
+        is_curved = (
+            orig_start_node.kind != NodeKind.CORNER
+            or orig_end_node.kind != NodeKind.CORNER
+            or orig_start_node.out_handle is not None
+            or orig_end_node.in_handle is not None
+        )
 
         # 3ノードを作成: left -> apex -> right
         n_left = Node(id=new_id(), position=p_left, kind=NodeKind.CORNER)
         n_apex = Node(id=new_id(), position=loc_apex, kind=NodeKind.CORNER)
         n_right = Node(id=new_id(), position=p_right, kind=NodeKind.CORNER)
+
+        if is_curved:
+            # 隣接セグメントの AUTO ハンドルを保護しつつ、ド・カステリョ分割で曲線形状を維持
+            controller.doc._materialize_auto_node(outer, seg_idx)
+            controller.doc._materialize_auto_node(outer, (seg_idx + 1) % n_nodes)
+            left_seg, mid_right = split_cubic_bezier(ctrls[0], ctrls[1], ctrls[2], ctrls[3], t_left)
+            t_right_rel = max(0.0, min(1.0, (t_right - t_left) / max(1e-9, 1.0 - t_left)))
+            _, right_seg = split_cubic_bezier(
+                mid_right[0], mid_right[1], mid_right[2], mid_right[3], t_right_rel
+            )
+            orig_start_node.out_handle = (
+                left_seg[1][0] - left_seg[0][0],
+                left_seg[1][1] - left_seg[0][1],
+            )
+            n_left.position = left_seg[3]
+            n_left.in_handle = (
+                left_seg[2][0] - left_seg[3][0],
+                left_seg[2][1] - left_seg[3][1],
+            )
+            n_left.out_handle = None
+            n_right.position = right_seg[0]
+            n_right.in_handle = None
+            n_right.out_handle = (
+                right_seg[1][0] - right_seg[0][0],
+                right_seg[1][1] - right_seg[0][1],
+            )
+            orig_end_node.in_handle = (
+                right_seg[2][0] - right_seg[3][0],
+                right_seg[2][1] - right_seg[3][1],
+            )
 
         # 外周ノード列の seg_idx と seg_idx+1 の間に [n_left, n_apex, n_right] を挿入
         new_nodes = list(nodes[:seg_idx + 1]) + [n_left, n_apex, n_right] + list(nodes[seg_idx + 1:])
@@ -231,6 +323,57 @@ class DartTool(BaseTool):
 
         for dead_id in dead_seams:
             controller.doc.seams.pop(dead_id, None)
+
+        # 元セグメントを参照していた既存 ElasticBand の再マッピング・分割・削除
+        def _clamp01(val: float) -> float:
+            return max(0.0, min(1.0, float(val)))
+
+        for bid, eb in list(controller.doc.elastic_bands.items()):
+            new_ranges: list[EdgeRange] = []
+            for er in eb.edge_ranges:
+                if er.piece_id != piece.id or er.path_id != outer.id:
+                    new_ranges.append(er)
+                    continue
+                is_fwd = er.start_node_id == orig_start_node.id and er.end_node_id == orig_end_node.id
+                is_rev = er.start_node_id == orig_end_node.id and er.end_node_id == orig_start_node.id
+                if not is_fwd and not is_rev:
+                    new_ranges.append(er)
+                    continue
+
+                p_t0 = float(er.t0) if is_fwd else (1.0 - float(er.t0))
+                p_t1 = float(er.t1) if is_fwd else (1.0 - float(er.t1))
+                min_p = min(p_t0, p_t1)
+                max_p = max(p_t0, p_t1)
+                er_rev = p_t0 > p_t1
+
+                if min_p < t_left - 1e-4:
+                    l_a = min_p / max(t_left, 1e-6)
+                    l_b = min(max_p, t_left) / max(t_left, 1e-6)
+                    lt0, lt1 = (_clamp01(l_b), _clamp01(l_a)) if er_rev else (_clamp01(l_a), _clamp01(l_b))
+                    new_ranges.append(EdgeRange(
+                        piece_id=piece.id,
+                        path_id=outer.id,
+                        start_node_id=orig_start_node.id,
+                        end_node_id=n_left.id,
+                        t0=lt0,
+                        t1=lt1,
+                    ))
+                if max_p > t_right + 1e-4:
+                    r_a = (max(min_p, t_right) - t_right) / max(1.0 - t_right, 1e-6)
+                    r_b = (max_p - t_right) / max(1.0 - t_right, 1e-6)
+                    rt0, rt1 = (_clamp01(r_b), _clamp01(r_a)) if er_rev else (_clamp01(r_a), _clamp01(r_b))
+                    new_ranges.append(EdgeRange(
+                        piece_id=piece.id,
+                        path_id=outer.id,
+                        start_node_id=n_right.id,
+                        end_node_id=orig_end_node.id,
+                        t0=rt0,
+                        t1=rt1,
+                    ))
+            if new_ranges:
+                eb.edge_ranges = new_ranges
+            else:
+                controller.doc.elastic_bands.pop(bid, None)
 
         # ダーツ両辺 (left -> apex) と (apex -> right) の縫合を生成
         seam_id = new_id()

@@ -18,7 +18,7 @@ from taremin_cloth.pattern.document import (
     SeamMode,
 )
 from taremin_cloth.pattern.editor import EditorController, EditorEvent
-from taremin_cloth.pattern.geometry import signed_area
+from taremin_cloth.pattern.geometry import Affine2D, signed_area
 from taremin_cloth.pattern.layout import compute_hud_layout
 from taremin_cloth.pattern.renderer import DrawCommandKind, build_render_commands
 from taremin_cloth.pattern.session import ViewTransform2D
@@ -642,6 +642,188 @@ class TestPatternEdgeOperations(unittest.TestCase):
         n_b_end = out_b.nodes[1]
         self.assertAlmostEqual(n_b_end.position[0], 0.42, places=4)
         self.assertAlmostEqual(n_b_end.position[1], 0.0, places=4)
+
+    def test_match_seam_shape_and_length_multi_piece_source(self):
+        """異なる2ピース（回転あり）を跨ぐ鎖縫合Aから単一ピースBへの形状・辺長同期（ease含む）が成功すること."""
+        doc = self.doc
+        p_a1 = doc.add_rectangle_piece((0.0, 0.0), (0.12, 0.2), name="Front")
+        out_a1 = p_a1.get_outer_path()
+        # 左端上辺は直線 (n2->n3) に軽い膨らみを付与して弧長 > 0.12 にする
+        out_a1.nodes[2].kind = NodeKind.CORNER
+        out_a1.nodes[2].out_handle = (-0.03, 0.03)
+        out_a1.nodes[3].in_handle = (0.03, 0.03)
+        er_a1 = EdgeRange(piece_id=p_a1.id, path_id=out_a1.id, start_node_id=out_a1.nodes[2].id, end_node_id=out_a1.nodes[3].id)
+
+        # Back は180°回転配置して2D座標向きが逆になっているケースを模擬
+        p_a2 = doc.add_rectangle_piece((0.0, 0.0), (0.14, 0.2), name="Back")
+        p_a2.transform = Affine2D(tx=0.40, ty=0.20, rotation_rad=math.pi)
+        out_a2 = p_a2.get_outer_path()
+        er_a2 = EdgeRange(piece_id=p_a2.id, path_id=out_a2.id, start_node_id=out_a2.nodes[2].id, end_node_id=out_a2.nodes[3].id)
+
+        p_b = doc.add_rectangle_piece((0.5, 0.0), (0.7, 0.2), name="Sleeve")
+        out_b = p_b.get_outer_path()
+        er_b = EdgeRange(piece_id=p_b.id, path_id=out_b.id, start_node_id=out_b.nodes[2].id, end_node_id=out_b.nodes[3].id)
+
+        seam = Seam(
+            id="arm_chain",
+            a=er_a1,
+            b=er_b,
+            chain_a=[er_a1, er_a2],
+            chain_b=[er_b],
+            reverse=True,
+            mode=SeamMode.CHAIN,
+        )
+        doc.seams[seam.id] = seam
+
+        len_a_total = doc.compute_edge_range_length(er_a1) + doc.compute_edge_range_length(er_a2)
+        ease = 0.02
+        ok = doc.match_seam_shape_and_length(seam.id, source_side="A", ease_value=ease)
+        self.assertTrue(ok)
+        self.assertEqual(len(seam.chain_b), 2)
+
+        len_b_after = sum(doc.compute_edge_range_length(er) for er in seam.chain_b)
+        self.assertAlmostEqual(len_b_after, len_a_total + ease, places=3)
+
+    def test_match_seam_shape_and_length_multi_piece_dst(self):
+        """単一ピースBから異なる2ピースを跨ぐA側チェーンへの辺長按分調整が成功すること."""
+        doc = self.doc
+        p_a1 = doc.add_rectangle_piece((0.0, 0.0), (0.10, 0.2), name="Front")
+        out_a1 = p_a1.get_outer_path()
+        er_a1 = EdgeRange(piece_id=p_a1.id, path_id=out_a1.id, start_node_id=out_a1.nodes[0].id, end_node_id=out_a1.nodes[1].id)
+
+        p_a2 = doc.add_rectangle_piece((0.2, 0.0), (0.34, 0.2), name="Back")
+        out_a2 = p_a2.get_outer_path()
+        er_a2 = EdgeRange(piece_id=p_a2.id, path_id=out_a2.id, start_node_id=out_a2.nodes[0].id, end_node_id=out_a2.nodes[1].id)
+
+        p_b = doc.add_rectangle_piece((0.5, 0.0), (0.80, 0.2), name="Sleeve")
+        out_b = p_b.get_outer_path()
+        er_b = EdgeRange(piece_id=p_b.id, path_id=out_b.id, start_node_id=out_b.nodes[0].id, end_node_id=out_b.nodes[1].id)
+
+        seam = Seam(
+            id="multi_dst",
+            a=er_a1,
+            b=er_b,
+            chain_a=[er_a1, er_a2],
+            chain_b=[er_b],
+            reverse=True,
+            mode=SeamMode.CHAIN,
+        )
+        doc.seams[seam.id] = seam
+
+        ok = doc.match_seam_shape_and_length(seam.id, source_side="B", mode="LENGTH_MOVE_END")
+        self.assertTrue(ok)
+        len_a_after = sum(doc.compute_edge_range_length(er) for er in seam.chain_a)
+        self.assertAlmostEqual(len_a_after, 0.30, places=3)
+
+    def test_copy_paste_multi_piece_edge_chain(self):
+        """複数ピースの連続辺を選択してコピーし、別ピース1辺へペーストできること."""
+        ctrl = self.controller
+        p1 = ctrl.doc.add_rectangle_piece((0.0, 0.0), (0.10, 0.2), name="P1")
+        out1 = p1.get_outer_path()
+        er1 = EdgeRange(piece_id=p1.id, path_id=out1.id, start_node_id=out1.nodes[0].id, end_node_id=out1.nodes[1].id)
+
+        p2 = ctrl.doc.add_rectangle_piece((0.2, 0.0), (0.35, 0.2), name="P2")
+        out2 = p2.get_outer_path()
+        er2 = EdgeRange(piece_id=p2.id, path_id=out2.id, start_node_id=out2.nodes[0].id, end_node_id=out2.nodes[1].id)
+
+        p3 = ctrl.doc.add_rectangle_piece((0.5, 0.0), (0.70, 0.2), name="Dst")
+        out3 = p3.get_outer_path()
+        er3 = EdgeRange(piece_id=p3.id, path_id=out3.id, start_node_id=out3.nodes[0].id, end_node_id=out3.nodes[1].id)
+
+        ctrl.selection.clear()
+        ctrl.selection.edge_ranges = [er1, er2]
+        self.assertTrue(ctrl.copy_selected_edge_shape())
+        self.assertIsNotNone(ctrl.edge_clipboard)
+        self.assertEqual(ctrl.edge_clipboard["num_segments"], 2)
+        self.assertAlmostEqual(ctrl.edge_clipboard["total_length"], 0.25, places=4)
+
+        ctrl.selection.clear()
+        ctrl.selection.select_edge(er3)
+        ctrl.shape_match_mode = "LENGTH_MOVE_END"
+        self.assertTrue(ctrl.paste_edge_shape())
+        len_p3 = sum(
+            ctrl.doc.compute_edge_range_length(EdgeRange(
+                piece_id=p3.id, path_id=out3.id, start_node_id=out3.nodes[i].id, end_node_id=out3.nodes[(i + 1) % len(out3.nodes)].id,
+            ))
+            for i in range(2)
+        )
+        self.assertAlmostEqual(len_p3, 0.25, places=3)
+
+    def test_match_seam_shape_and_length_discontinuous_multi_piece_fails(self):
+        """同一ピース内で不連続な複数辺が含まれる場合は False を返すこと."""
+        doc = self.doc
+        p_a = doc.add_rectangle_piece((0.0, 0.0), (0.12, 0.2), name="P1")
+        out_a = p_a.get_outer_path()
+        # 下辺(0->1) と 上辺(2->3) は不連続
+        er_bot = EdgeRange(piece_id=p_a.id, path_id=out_a.id, start_node_id=out_a.nodes[0].id, end_node_id=out_a.nodes[1].id)
+        er_top = EdgeRange(piece_id=p_a.id, path_id=out_a.id, start_node_id=out_a.nodes[2].id, end_node_id=out_a.nodes[3].id)
+
+        p_b = doc.add_rectangle_piece((0.3, 0.0), (0.5, 0.2), name="P2")
+        out_b = p_b.get_outer_path()
+        er_b = EdgeRange(piece_id=p_b.id, path_id=out_b.id, start_node_id=out_b.nodes[0].id, end_node_id=out_b.nodes[1].id)
+
+        seam = Seam(
+            id="disjoint",
+            a=er_bot,
+            b=er_b,
+            chain_a=[er_bot, er_top],
+            chain_b=[er_b],
+            mode=SeamMode.CHAIN,
+        )
+        doc.seams[seam.id] = seam
+        self.assertFalse(doc.match_seam_shape_and_length(seam.id, source_side="A"))
+
+    def test_match_seam_shape_and_length_multi_piece_source_preserves_dst_sleeve_cap_silhouette(self):
+        """2ピース跨ぎ鎖から既存の2辺袖山チェーンへ合わせる際、袖山頂シルエットを潰さず弧長のみ一致させること."""
+        from taremin_cloth.pattern.document import Node, Path, PathRole, Piece
+
+        doc = self.doc
+        # 2ピース跨ぎのA側（前・後アームホール、合計約 22.8cm > 袖山直線弦長和 21.4cm）
+        p_front = doc.add_rectangle_piece((0.0, 0.0), (0.12, 0.114), name="Front")
+        out_f = p_front.get_outer_path()
+        er_f = EdgeRange(piece_id=p_front.id, path_id=out_f.id, start_node_id=out_f.nodes[1].id, end_node_id=out_f.nodes[2].id)
+
+        p_back = doc.add_rectangle_piece((0.20, 0.0), (0.32, 0.114), name="Back")
+        out_b = p_back.get_outer_path()
+        er_b = EdgeRange(piece_id=p_back.id, path_id=out_b.id, start_node_id=out_b.nodes[1].id, end_node_id=out_b.nodes[2].id)
+
+        # 袖山頂 (-0.400, 0.175) を持つ5角形袖（袖山2辺の現在長 約 22.0cm）
+        n_b0 = Node(id="s_b0", position=(-0.470, 0.00))
+        n_b1 = Node(id="s_b1", position=(-0.330, 0.00))
+        n_u1 = Node(id="s_u1", position=(-0.315, 0.110))
+        n_cap = Node(
+            id="s_cap",
+            position=(-0.400, 0.175),
+            kind=NodeKind.SMOOTH,
+            in_handle=(0.038, 0.0),
+            out_handle=(-0.038, 0.0),
+        )
+        n_u0 = Node(id="s_u0", position=(-0.485, 0.110))
+        sl_path = Path(id="sl_outer", role=PathRole.OUTER, nodes=[n_b0, n_b1, n_u1, n_cap, n_u0], closed=True)
+        p_sleeve = Piece(id="sleeve_l", name="Sleeve_L", outer_path_id=sl_path.id, paths={sl_path.id: sl_path})
+        doc.pieces[p_sleeve.id] = p_sleeve
+
+        er_s1 = EdgeRange(piece_id=p_sleeve.id, path_id=sl_path.id, start_node_id=n_u1.id, end_node_id=n_cap.id)
+        er_s2 = EdgeRange(piece_id=p_sleeve.id, path_id=sl_path.id, start_node_id=n_cap.id, end_node_id=n_u0.id)
+
+        seam = Seam(
+            id="arm_cap_chain",
+            a=er_f,
+            b=er_s1,
+            chain_a=[er_f, er_b],
+            chain_b=[er_s1, er_s2],
+            reverse=True,
+            mode=SeamMode.CHAIN,
+        )
+        doc.seams[seam.id] = seam
+
+        len_a_total = doc.compute_edge_range_length(er_f) + doc.compute_edge_range_length(er_b)
+        ok = doc.match_seam_shape_and_length(seam.id, source_side="A")
+        self.assertTrue(ok)
+        # 袖山頂の高さ Y=0.175 が潰されず維持されること
+        self.assertAlmostEqual(n_cap.position[1], 0.175, places=4)
+        len_b_after = sum(doc.compute_edge_range_length(er) for er in seam.chain_b)
+        self.assertAlmostEqual(len_b_after, len_a_total, delta=1e-3)
 
 
 if __name__ == "__main__":

@@ -1080,9 +1080,13 @@ class TAREMIN_CLOTH_PT_pattern(bpy.types.Panel):
             col_details.prop(active_grp, "name", text=i18n.trans("Name"))
             col_details.prop(active_grp, "scale", text=i18n.trans("Scale (Rest Length)"), slider=True)
             col_details.prop(active_grp, "stiffness_multiplier", text=i18n.trans("Stiffness Multiplier"))
+            col_details.prop(active_grp, "shrink_rate", text=i18n.trans("Shrink Rate"), slider=True)
+            col_details.prop(active_grp, "wait_sewing_closure", text=i18n.trans("Wait Sewing Closure"), slider=True)
             col_details.prop(active_grp, "color", text=i18n.trans("Line Color"))
             n_edges = len(active_grp.get_edge_indices())
             col_details.label(text=f"{i18n.trans('Registered Edges:')} {n_edges}", icon='INFO')
+            if getattr(active_grp, "pattern_source_id", ""):
+                col_details.label(text=i18n.trans("Linked to Pattern"), icon='LINKED')
 
         row_elastic_disp = box_elastic.row(align=True)
         row_elastic_disp.prop(settings, "show_elastic_overlay", text=i18n.trans("Show Overlay"))

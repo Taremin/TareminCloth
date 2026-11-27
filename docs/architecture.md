@@ -732,6 +732,10 @@ graph TD
   - 緩和係数・ポストリラクゼーション反復回数
 - **伸縮グループ（ゴム紐エフェクト）**:
   - 指定エッジグループの自然長スケール（`set_edge_rest_length_scales`）の初期登録およびリアルタイム変更。
+  - `TareminClothElasticGroup` は `shrink_rate`（段階的収縮補間係数）、`wait_sewing_closure`（縫合完了率による収縮待機閾値）、`pattern_source_id`（型紙由来グループ識別子）を保持し、`stiffness_multiplier` はゴム紐の柔らかさを表現するため下限 `0.005` まで指定可能。
+  - `wait_sewing_closure > 0` の待機判定は、`enable_sewing_priority=False`（既定）時でも `runner.py` が `sync_cloth_parameters` の直前に `sim.measure_sewing_closure_ratio(pos_2d)` を呼び出して最新結合率を計測し、一度閾値へ到達して解除されたグループは一時的な距離揺らぎで巻き戻らないようラッチキャッシュ（`_elastic_wait_released`）で管理する。
+  - 縫合ルーズエッジ混在時にメッシュ辺番号とシミュレーション距離エッジ番号がずれないよう、`mesh_edge_to_sim_edge` マップを介して対象エッジを正確に対応付ける（独立 GUI の `ClothGuiClient.send_update_elastic_scales` も同様に `mesh_edge_to_sim_edge` を適用。なお独立 GUI プロトコル `UpdateElasticScales` は現時点で `scale` のみ同期する）。
+  - Rust コアの `apply_distance_compliances` では、構造エッジに対して引張コンプライアンス（`tension_compliance`）へ `mult` を、圧縮コンプライアンス（`compression_compliance`）へ `mult.min(1.0)` を個別適用し、柔らかいゴム (`mult < 1.0`) では引張・圧縮双方の剛性を下げて座屈を抑え、強いゴム (`mult > 1.0`) では引張のみ強化して圧縮硬直を防止する。
 - **動的アタッチメントピン**:
   - アーマチュアボーンや外部オブジェクトに追従する頂点ピン座標・重みの動的同期（`set_pin_target`）。
 
@@ -1217,7 +1221,7 @@ graph TD
 ### 13.1 主要コンポーネント
 
 1. **型紙コア文書データモデル (`python/taremin_cloth/pattern/document.py`, `history.py`)**:
-   - `Document`: ピース（`Piece`）、パス（`Path`）、制御点ノード（`Node`）、縫合（`Seam`）、ノッチ（`Notch`）、アンカー（`Anchor`）、3D配置（`Placement`）、下絵画像（`ReferenceImage`）を保持。
+   - `Document`: ピース（`Piece`）、パス（`Path`）、制御点ノード（`Node`）、縫合（`Seam`、`shrink` 倍率対応）、型紙連動伸縮バンド（`ElasticBand`：`scale`, `stiffness_multiplier`, `shrink_rate`, `wait_sewing_closure`）、ノッチ（`Notch`）、アンカー（`Anchor`）、3D配置（`Placement`）、下絵画像（`ReferenceImage`）を保持。辺分割（`insert_node_on_segment`）時は既存 `ElasticBand.edge_ranges` も分割辺へ自動再マッピングする。
    - `HistoryManager`: SHA-256 ハッシュ指紋計算による重複排除、インタラクティブ操作用トランザクション（`begin_transaction`, `commit_transaction`, `cancel_transaction`）、およびインプレース更新（`undo_in_place`, `redo_in_place`）を備えた最大50件の Undo/Redo スタック。
    - `Document.save_to_file` / `Document.load_from_file`: 外部 `.json` ファイルとの可逆シリアライズ（不正ファイルの読み込み失敗時は既存状態を保持）。
    - Blender 完全非依存であり、CLI やスタンドアロンテストで全操作をミリ秒単位で検証可能。
@@ -1226,7 +1230,7 @@ graph TD
    - `polygon.py`: Shoelace 符号付き面積、反時計回り (CCW) 正規化、耳刈り法（Ear-Clipping）による凹凸対応三角形化（`triangulate_polygon_2d`）、Winding Number 内外判定、自己交差検査、2線分交差（`segment_intersection`）、線分・AABB 交差判定（`segment_intersects_aabb`）。
    - `transform.py`: 2D アフィン変換（平行移動・回転・拡大縮小）、軸平行バウンディングボックス。
 3. **対話ツール体系 & ヒットテスト (`python/taremin_cloth/pattern/tools/`, `session.py`, `transform_ops.py`, `editor.py`, `keymap.py`)**:
-   - `hit_test`: 要素優先順位（ハンドル > ノード > ノッチ > 辺 > 内部線 > ピース内部）による選択判定。画面ピクセル換算（12px）の動的許容半径によるズーム倍率非依存のヒット判定。
+   - `hit_test`: 要素優先順位（ハンドル > ノード > ノッチ > 縫合/辺/内部線 > ピース内部）による選択判定。画面ピクセル換算（12px）の動的許容半径によるズーム倍率非依存のヒット判定。外周辺と内部線は距離の近い方を優先（同距離時は外周辺優先）し、同一ピース左右辺縫合のように縫合端線が外周辺と重なる場合は縫合が辺より明確に近い場合のみ縫合を優先する。
    - `SelectTool` & `transform_ops.py`:
      - ピース内部（`PIECE_BODY`）と外周辺/内部線（`EDGE` / `INTERNAL_PATH`）の選択・ドラッグ移動を分離（辺選択では `piece_ids` へ混入させず、辺ドラッグ時は端点ノード＋ベジェハンドル＋関連ノッチを相対形状維持で平行移動）。
      - 3px 移動閾値による Pending Click / `Shift+クリック` トグル状態機械、空白からの矩形ボックスドラッグによるノード・ピースおよび交差辺（`find_edges_intersecting_box`）一括選択、単一基準点スナップ付き平行移動。
@@ -1248,14 +1252,14 @@ graph TD
      - `NotchTool`: 外周辺上への合印切り込み（V字・U字・スリット）配置。既存ノッチ `< 1mm` 近接時は既存ノッチ選択へ自動切替。
      - `SplitEdgeTool`（`tools/split.py`）: 外周辺および内部線（`INTERNAL_PATH`）の任意位置分割・新規 `Node` 自動選択。既存ノッチ位置も `8mm` スナップ候補に含め、同位置で分割した場合はノッチを置換し別位置なら新セグメントへ自動再マッピングする。
    - `CutTool`: 弧長サンプリング交差判定と `split_cubic_bezier` による曲線対応ピース2分割、および元の縫合・ノッチ（$`t`$ 比率再計算）・アンカー（内外判定振り分け）・内部線/穴の自動引き継ぎ。
-   - `DartTool`: 曲線弧長位置サンプリング（`point_at_arc_length`）による開口部2点算出と、三角スリット切り込み・自動縫合。
-   - `SewTool`: 2辺クリックによる基本縫合、およびShift+クリック・Enter確定による鎖縫合（1対多、多対多）。
+   - `DartTool`: 曲線弧長位置サンプリング（`point_at_arc_length`）による開口部2点算出、`[-/+]` / `W` / HUD `"dart_width"` による開口幅指定（cm）、ド・カステリョ曲線分割による接線・ベジェハンドル維持、および三角スリット切り込み・自動縫合。
+   - `SewTool`: 外周辺（`EDGE`）および内部線（`INTERNAL_PATH`）への2辺クリック基本縫合（既定 `reverse=True`、3D配置済みかつ非直交・距離差明確時の向き自動判定、ねじれ警告表示）、1辺目通常クリック直後の同一ピース `Shift+クリック` による A 側鎖延長復帰、および `Shift+クリック`・`Enter` 確定による多対多鎖縫合（多ピース跨ぎ鎖の `match_seam_shape_and_length` / `copy_selected_edge_shape` 対応）。
    - `keymap.py` & モーダル状態保護 (`ops/pattern.py`): ツール切替ショートカットを数字キー（`1`〜`9`, `0`：`DEFAULT_TOOL_HOTKEYS`、`0`=`SPLIT_EDGE`）に統一。`resolve_tool_hotkey` / `get_tool_hotkey_label` はオプション `hotkeys` 辞書引数を備え、将来の `0`〜`9` カスタム割り当てに対応。`EditorController.is_modal_input_active` によりモーダル変形・数値入力・ドラッグ操作中はツール切替や `L` / `ESC` のオペレーター終了をバイパス。作図・ドラッグ中の右クリックはまず `tool.cancel` でツール操作をキャンセルし、未変更終了時は 3D 再ビルドをスキップする。
 4. **イミュータブル描画コマンド生成 & GPU描画 (`renderer.py`, `cards.py`, `canvas.py`, `layout.py`)**:
    - `build_render_commands`: ドキュメントとセッション状態から `DrawCommand`（`LINE`, `POLYLINE`, `POLYGON`, `CIRCLE`, `RECT`, `TEXT`, `IMAGE`）のリストを純粋関数として生成。
    - 5領域HUDレイアウト（ヘッダーバー、左ツールレール、下部アクションバー、右上情報カード、数値入力カード）。
    - 選択辺のハイライト表示（`POLYLINE` 総数を不変に保ちつつ選択セグメントのみ専用色・太線描画）およびモーダル変形中の軸ロックガイドライン・ピボット円・ラバーバンド線・操作ヒント表示。
-   - 単一/複数要素対応情報カード（`cards.py`）: 未選択＋下絵設定時（ファイル名、表示トグル、不透明度スライダー、幅・Offset X/Y 数値編集、Clear ボタン）、頂点（1点座標編集 / 複数点サマリー＆X/Y 8方向整列ボタン）、辺（単一辺 Subdivide/Unfold/Mirror/Match、複数辺 Subdivide All）、縫合（Match A->B, Match B->A, Mode, Flip Direction (`F`), Flip Curvature, Ease, Mismatch常時表示）、ピース（単一および複数選択時の `Mixed` 表示・共通属性/配置一括更新・`active_piece_id` 基準スライダー/コンパス・非ボーン配置向け `Placement.preset` クイック配置および `offset_3d`/`euler_3d` 数値編集・穴切替）。
+   - 単一/複数要素対応情報カード（`cards.py`）: 未選択＋下絵設定時（ファイル名、表示トグル、不透明度スライダー、幅・Offset X/Y 数値編集、Clear ボタン）、`DART` ツール時（ダーツ幅 cm 編集）、頂点（1点: 座標・種別 `[Corner][Smooth][Auto]` 直接ボタン・`in_handle`/`out_handle` cm 数値編集・`Reset Handles` / 複数点サマリー＆X/Y 8方向整列ボタン）、辺（単一辺 Subdivide/Unfold/Mirror/Match、複数辺 Subdivide All、`ElasticBand` トグル追加と名称・`scale`・`stiffness_multiplier`・`shrink_rate`・`wait_sewing_closure` インライン編集）、縫合（Match A->B, Match B->A, Mode, `Shrink` 倍率編集, Flip Direction (`F`), Flip Curvature, Ease, Mismatch常時表示）、ピース（単一選択時 `Piece.name` インラインリネーム・複数選択時の `Mixed` 表示・共通属性/配置一括更新・`active_piece_id` 基準スライダー/コンパス・`Placement.bone_tilt_deg` チルト角オフセット・非ボーン配置向け `Placement.preset` クイック配置および `offset_3d`/`euler_3d` 数値編集・穴切替）。2Dキャンバスでは `ElasticBand` 対象辺を専用色でハイライト描画する（`renderer.py`）。
    - ツールレールのクリックによるツール切替、下部「Build 3D」「Close」ボタンクリック、および情報カード内数値（解像度・レイヤーID・下絵幅/オフセット等）のインライン編集・cm単位解釈（`parse_length_input`）。
    - 寸法線表示（Lキートグル）、ノッチ描画・辺上プレビュー描画（`EdgePointPreviewState` / 後方互換 `NotchPreviewState` に基づき、`NotchTool` ホバー・`SelectTool` ノッチドラッグ・`SplitEdgeTool` 及び `SelectTool` `Ctrl` ホバー時に形状別マーカー（ノッチ形状 または 法線分割ガイド線＋円）、スナップ種別バッジ、分割後前後区間長を表示し、重なる既存 `dimension_text` を内部線含め抑止）、内部線描画、下絵画像（参考画像）に対応。下絵画像本体（`DrawCommandKind.IMAGE`）は背景グリッド線の背面に、境界枠線（`POLYLINE`）はグリッド前面に配置される。
    - `PatternCanvasRenderer`: Blender 3Dビューポートの `POST_PIXEL` コールバックで `gpu` / `blf` API を用いて描画（凹多角形は `triangulate_polygon_2d` による耳刈り分割）。下絵画像は組み込みシェーダー `IMAGE_COLOR` と `gpu.texture.from_image` を用いてアルファブレンド描画し、`bpy.data.images` データブロック名キャッシュ・失敗パス負キャッシュ・`size <= 0` ガード・`clear_image_cache` による明示無効化を備える。
@@ -1263,7 +1267,8 @@ graph TD
 5. **非破壊3Dメッシュ統合ビルド (`build_types.py`, `build.py`)**:
    - オブジェクトを削除・再生成せず、`clear_simulators()` 後に `mesh.clear_geometry()` と `mesh.from_pydata()` でジオメトリのみ In-Place 更新。
    - 既存オブジェクトのマテリアル、モディファイア、物理設定を維持し、既存のユーザー頂点グループ（`Cloth_Pin` 等）は旧 `UVMap_Pattern` 上の 2D 重心座標補間により新トポロジーへ自動引き継ぎする。
-   - 部分縫合（`t0, t1`）境界位置へのメッシュ頂点自動注入、および鎖縫合・部分縫合を含む全縫合ペアの両側合計ステップ数の同期（`_synchronize_document_seams`）。
+   - 部分縫合（`t0, t1`）境界位置および内部線（`INTERNAL`）拘束セグメントへのメッシュ頂点自動注入・回収（`sample_internal_path_constraints`, `_extract_internal_segment_verts_from_mesh`）、および累積弧長丸め配分（`_distribute_subdivisions`）による鎖縫合・部分縫合を含む全縫合ペアの両側ステップ数均等同期（`_synchronize_document_seams`）。
+   - `ElasticBandGeometry` 出力および非破壊同期: `build_garment_mesh_geometry` が型紙連動 `ElasticBand`（`pattern_elastic`）と `Seam.shrink`（`seam_shrink`）に対応するメッシュ辺頂点ペアを抽出し、`build_garment_mesh_in_place` が `pattern_source_id` をキーに `taremin_cloth.elastic_groups` へ非破壊同期する（`pattern_source_id` が空の手動設定グループは保持）。
    - **ノッチ（合印）による辺分割と部分縫合の頂点同期**:
      - 外周辺上のノッチ位置および部分縫合（`EdgeRange` の `t0, t1`）境界において、実寸弧長近接統合（`merge_breakpoints_by_arc_length`、最小間隔1mm）を適用した上で、セグメントをサブセグメント `BoundarySegmentIR`（`@sub{j}`、`base_segment_id`, `t_start`, `t_end`）へ自動分割。
      - 各サブセグメントが独立した目標分割数を保持することで、同一辺を複数の相手ピースと部分縫合する際の上書き競合を解消。

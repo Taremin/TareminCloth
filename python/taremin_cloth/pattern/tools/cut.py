@@ -578,3 +578,100 @@ class CutTool(BaseTool):
                 anchor.piece_id = id_a
             else:
                 anchor.piece_id = id_b
+
+        # 4. 伸縮バンド (ElasticBands) の引き継ぎ・分割・クリーンアップ
+        def _clamp01_eb(val: float) -> float:
+            return max(0.0, min(1.0, float(val)))
+
+        for bid, eb in list(doc.elastic_bands.items()):
+            updated_ranges: list[EdgeRange] = []
+            for er in eb.edge_ranges:
+                if er.piece_id != orig_piece_id:
+                    updated_ranges.append(er)
+                    continue
+
+                s_a = orig_to_new_a.get(er.start_node_id)
+                e_a = orig_to_new_a.get(er.end_node_id)
+                if s_a and e_a:
+                    updated_ranges.append(EdgeRange(
+                        piece_id=id_a,
+                        path_id=path_id_a,
+                        start_node_id=s_a,
+                        end_node_id=e_a,
+                        t0=float(er.t0),
+                        t1=float(er.t1),
+                    ))
+                    continue
+
+                s_b = orig_to_new_b.get(er.start_node_id)
+                e_b = orig_to_new_b.get(er.end_node_id)
+                if s_b and e_b:
+                    updated_ranges.append(EdgeRange(
+                        piece_id=id_b,
+                        path_id=path_id_b,
+                        start_node_id=s_b,
+                        end_node_id=e_b,
+                        t0=float(er.t0),
+                        t1=float(er.t1),
+                    ))
+                    continue
+
+                cut_parts: list[EdgeRange] = []
+                for hit, target_piece_id, target_path_id, seg_start_nid, seg_end_nid, is_first_half in (
+                    (hit0, id_b, path_id_b, orig_to_new_b.get(nodes[hit0.seg_idx].id), node_cut0_b.id, True),
+                    (hit0, id_a, path_id_a, node_cut0_a.id, orig_to_new_a.get(nodes[(hit0.seg_idx + 1) % len(nodes)].id), False),
+                    (hit1, id_a, path_id_a, orig_to_new_a.get(nodes[hit1.seg_idx].id), node_cut1_a.id, True),
+                    (hit1, id_b, path_id_b, node_cut1_b.id, orig_to_new_b.get(nodes[(hit1.seg_idx + 1) % len(nodes)].id), False),
+                ):
+                    if not seg_start_nid or not seg_end_nid:
+                        continue
+                    n0_id = nodes[hit.seg_idx].id
+                    n1_id = nodes[(hit.seg_idx + 1) % len(nodes)].id
+                    is_fwd = er.start_node_id == n0_id and er.end_node_id == n1_id
+                    is_rev = er.start_node_id == n1_id and er.end_node_id == n0_id
+                    if not is_fwd and not is_rev:
+                        continue
+
+                    p_t0 = float(er.t0) if is_fwd else (1.0 - float(er.t0))
+                    p_t1 = float(er.t1) if is_fwd else (1.0 - float(er.t1))
+                    min_p = min(p_t0, p_t1)
+                    max_p = max(p_t0, p_t1)
+                    er_rev = p_t0 > p_t1
+
+                    if is_first_half:
+                        ov_a = min_p
+                        ov_b = min(max_p, hit.edge_t)
+                        if ov_b - ov_a > 1e-4 and hit.edge_t > 1e-6:
+                            sub_a = _clamp01_eb(ov_a / hit.edge_t)
+                            sub_b = _clamp01_eb(ov_b / hit.edge_t)
+                            t0_n, t1_n = (sub_b, sub_a) if er_rev else (sub_a, sub_b)
+                            cut_parts.append(EdgeRange(
+                                piece_id=target_piece_id,
+                                path_id=target_path_id,
+                                start_node_id=seg_end_nid if er_rev else seg_start_nid,
+                                end_node_id=seg_start_nid if er_rev else seg_end_nid,
+                                t0=(1.0 - t0_n) if er_rev else t0_n,
+                                t1=(1.0 - t1_n) if er_rev else t1_n,
+                            ))
+                    else:
+                        ov_a = max(min_p, hit.edge_t)
+                        ov_b = max_p
+                        denom = max(1e-6, 1.0 - hit.edge_t)
+                        if ov_b - ov_a > 1e-4:
+                            sub_a = _clamp01_eb((ov_a - hit.edge_t) / denom)
+                            sub_b = _clamp01_eb((ov_b - hit.edge_t) / denom)
+                            t0_n, t1_n = (sub_b, sub_a) if er_rev else (sub_a, sub_b)
+                            cut_parts.append(EdgeRange(
+                                piece_id=target_piece_id,
+                                path_id=target_path_id,
+                                start_node_id=seg_end_nid if er_rev else seg_start_nid,
+                                end_node_id=seg_start_nid if er_rev else seg_end_nid,
+                                t0=(1.0 - t0_n) if er_rev else t0_n,
+                                t1=(1.0 - t1_n) if er_rev else t1_n,
+                            ))
+                updated_ranges.extend(cut_parts)
+
+            if updated_ranges:
+                eb.edge_ranges = updated_ranges
+            else:
+                del doc.elastic_bands[bid]

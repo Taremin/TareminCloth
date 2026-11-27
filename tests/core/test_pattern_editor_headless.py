@@ -582,6 +582,52 @@ class TestPatternEditorHeadless(unittest.TestCase):
         ctrl.handle_event(EditorEvent(screen_pos=(130.0, 140.0), is_release=True, button="LEFT"))
         self.assertEqual(ctrl.selection.piece_ids, {rect_id})
 
+    def test_piece_name_inline_rename_and_unique_collision(self):
+        """単一ピース選択時に HUD piece_name 欄クリックでインラインリネーム・重複回避・Undo が動作すること."""
+        from taremin_cloth.pattern.layout import compute_hud_layout
+
+        ctrl = self.controller
+        p1 = ctrl.doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Panel")
+        p2 = ctrl.doc.add_rectangle_piece((0.3, 0.0), (0.5, 0.2), name="Other")
+        layout = compute_hud_layout(*ctrl.screen_size)
+        rect = layout.card_fields["piece_name"]
+        cx = rect.x + rect.w * 0.5
+        cy = rect.y + rect.h * 0.5
+
+        # 複数選択時は piece_name リネームは無効
+        ctrl.selection.select_piece(p1.id)
+        ctrl.selection.select_piece(p2.id, add=True)
+        ctrl.handle_event(EditorEvent(screen_pos=(cx, cy), is_press=True, button="LEFT"))
+        self.assertIsNone(ctrl.editing_field)
+
+        # 単一選択でリネーム開始
+        ctrl.selection.select_piece(p1.id)
+        self.assertTrue(ctrl.handle_event(EditorEvent(screen_pos=(cx, cy), is_press=True, button="LEFT")))
+        self.assertEqual(ctrl.editing_field, "piece_name")
+        for _ in range(10):
+            ctrl.handle_event(EditorEvent(is_press=True, key="BACK_SPACE"))
+        for ch in "Front Main_1":
+            ctrl.handle_event(EditorEvent(is_press=True, key=("SPACE" if ch == " " else ch), unicode=ch))
+        ctrl.handle_event(EditorEvent(is_press=True, key="ENTER"))
+        self.assertIsNone(ctrl.editing_field)
+        self.assertEqual(ctrl.doc.pieces[p1.id].name, "Front Main_1")
+
+        # 既存ピースと同名へ変更時は重複ユニーク化されること
+        ctrl.handle_event(EditorEvent(screen_pos=(cx, cy), is_press=True, button="LEFT"))
+        for _ in range(20):
+            ctrl.handle_event(EditorEvent(is_press=True, key="BACK_SPACE"))
+        for ch in "Other":
+            ctrl.handle_event(EditorEvent(is_press=True, key=ch, unicode=ch))
+        ctrl.handle_event(EditorEvent(is_press=True, key="ENTER"))
+        self.assertNotEqual(ctrl.doc.pieces[p1.id].name, "Other")
+        self.assertTrue(ctrl.doc.pieces[p1.id].name.startswith("Other"))
+
+        # Undo で元の名前へ段階復帰すること
+        ctrl.handle_event(EditorEvent(ctrl=True, key="Z"))
+        self.assertEqual(ctrl.doc.pieces[p1.id].name, "Front Main_1")
+        ctrl.handle_event(EditorEvent(ctrl=True, key="Z"))
+        self.assertEqual(ctrl.doc.pieces[p1.id].name, "Panel")
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -304,6 +304,7 @@ pub struct GpuClothSimulator {
     pub(crate) sewing_priority_frame: u32, // 有効化後の経過フレーム数
     pub(crate) sewing_priority_ramp_t: f32, // 0.0〜1.0 (復帰ランプ進行度)
     pub(crate) sewing_priority_ratio: f32, // 最後に測定された結合率キャッシュ
+    pub(crate) last_measured_sewing_closure_ratio: Option<f32>, // 優先モード外での結合率キャッシュ
 
     // デバッグ記録用
     pub mesh_edges: Vec<[u32; 2]>,
@@ -649,6 +650,7 @@ impl GpuClothSimulator {
             sewing_priority_frame: 0,
             sewing_priority_ramp_t: 0.0,
             sewing_priority_ratio: 0.0,
+            last_measured_sewing_closure_ratio: None,
             mesh_edges,
 
             mesh_faces,
@@ -1195,8 +1197,10 @@ impl GpuClothSimulator {
                 c.tension_compliance = Self::scale_compliance(shear_comp, mult);
                 c.compression_compliance = Self::scale_compliance(shear_comp, mult);
             } else {
+                // やんわり収縮(mult < 1.0)では圧縮剛性も下げて座屈を抑え、
+                // 強いゴム(mult > 1.0)では引張のみ強化して圧縮硬直を防ぐ
                 c.tension_compliance = Self::scale_compliance(tension_comp, mult);
-                c.compression_compliance = Self::scale_compliance(compression_comp, mult);
+                c.compression_compliance = Self::scale_compliance(compression_comp, mult.min(1.0));
             }
         }
         if !self.distance_constraints.is_empty() {
@@ -1289,6 +1293,7 @@ impl GpuClothSimulator {
         self.sewing_priority_frame = 0;
         self.sewing_priority_ramp_t = 0.0;
         self.sewing_priority_ratio = 0.0;
+        self.last_measured_sewing_closure_ratio = None;
     }
 
     /// 縫合優先モードのラッチ内部状態を取得する (記録・再現用)。
@@ -1333,6 +1338,7 @@ impl GpuClothSimulator {
             self.sewing_priority_merge_dist,
         );
         self.sewing_priority_ratio = ratio;
+        self.last_measured_sewing_closure_ratio = Some(ratio);
         self.sewing_priority_frame = self.sewing_priority_frame.saturating_add(1);
 
         // 片道ラッチ: 閾値到達または上限フレーム超過で確定し、二度と戻さない (振動防止)。
@@ -1370,12 +1376,39 @@ impl GpuClothSimulator {
         smoothstep01(self.sewing_priority_ramp_t)
     }
 
-    /// 最後に測定された縫合結合率キャッシュを返す。
-    pub fn sewing_closure_ratio(&self) -> f32 {
-        if !self.sewing_priority_enabled || self.sewing_constraints.is_empty() {
+    /// 縫合優先モードの有効状態に関わらず現在座標から縫合結合率を測定してキャッシュする
+    pub fn measure_sewing_closure_ratio(
+        &mut self,
+        positions: &[[f32; 3]],
+        merge_dist: Option<f32>,
+    ) -> f32 {
+        if self.sewing_constraints.is_empty() {
+            self.last_measured_sewing_closure_ratio = Some(1.0);
             return 1.0;
         }
-        self.sewing_priority_ratio
+        let dist = merge_dist
+            .unwrap_or_else(|| {
+                if self.sewing_priority_enabled {
+                    self.sewing_priority_merge_dist
+                } else {
+                    self.sewing_lock_distance.max(0.015)
+                }
+            })
+            .max(1e-4);
+        let ratio = Self::compute_sewing_closure_ratio(positions, &self.sewing_constraints, dist);
+        self.last_measured_sewing_closure_ratio = Some(ratio);
+        ratio
+    }
+
+    /// 最後に測定された縫合結合率キャッシュを返す。
+    pub fn sewing_closure_ratio(&self) -> f32 {
+        if self.sewing_constraints.is_empty() {
+            return 1.0;
+        }
+        if self.sewing_priority_enabled {
+            return self.sewing_priority_ratio;
+        }
+        self.last_measured_sewing_closure_ratio.unwrap_or(1.0)
     }
 
     /// 縫合優先モードにより現在重力が抑制されているか (ラッチ前) を返す。
@@ -1538,6 +1571,19 @@ impl GpuClothSimulator {
             let constraint_idx = self.original_edge_to_constraint[edge_idx];
             if constraint_idx != usize::MAX && constraint_idx < self.distance_constraints.len() {
                 return self.distance_constraints[constraint_idx].tension_compliance;
+            }
+        }
+        0.0
+    }
+
+    /// 指定された元エッジインデックスの現在の実効圧縮コンプライアンスを取得する（テスト検証用）
+    #[cfg(test)]
+    pub fn get_edge_compression_compliance(&self, edge_idx: u32) -> f32 {
+        let edge_idx = edge_idx as usize;
+        if edge_idx < self.original_edge_to_constraint.len() {
+            let constraint_idx = self.original_edge_to_constraint[edge_idx];
+            if constraint_idx != usize::MAX && constraint_idx < self.distance_constraints.len() {
+                return self.distance_constraints[constraint_idx].compression_compliance;
             }
         }
         0.0

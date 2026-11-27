@@ -192,6 +192,104 @@ class TestPatternCutDartUnfold(unittest.TestCase):
         self.assertIn(remapped_notch.piece_id, (p_a.id, p_b.id))
         self.assertNotEqual(remapped_notch.piece_id, ellipse.id)
 
+    def test_dart_width_hud_and_hotkey(self) -> None:
+        """DartTool の開口幅を HUD 入力および [-/+] キーで変更できること."""
+        from taremin_cloth.pattern.layout import compute_hud_layout
+
+        ctrl = self.controller
+        ctrl.selection.clear()
+        ctrl.set_active_tool("DART")
+        tool = ctrl.tools["DART"]
+        self.assertIsInstance(tool, DartTool)
+
+        layout = compute_hud_layout(*ctrl.screen_size)
+        dw_rect = layout.card_fields["dart_width"]
+        ctrl.handle_event(EditorEvent(
+            screen_pos=(dw_rect.x + dw_rect.w * 0.5, dw_rect.y + dw_rect.h * 0.5),
+            is_press=True,
+            button="LEFT",
+        ))
+        self.assertEqual(ctrl.editing_field, "dart_width")
+        for _ in range(10):
+            ctrl.handle_event(EditorEvent(is_press=True, key="BACK_SPACE"))
+        for ch in "4.0":
+            ctrl.handle_event(EditorEvent(is_press=True, key=ch, unicode=ch))
+        ctrl.handle_event(EditorEvent(is_press=True, key="ENTER"))
+        self.assertAlmostEqual(ctrl.dart_width, 0.04, places=5)
+        self.assertAlmostEqual(tool.default_width, 0.04, places=5)
+
+        ctrl.handle_event(EditorEvent(is_press=True, key="EQUAL"))
+        self.assertAlmostEqual(ctrl.dart_width, 0.045, places=5)
+        ctrl.handle_event(EditorEvent(is_press=True, key="MINUS"))
+        self.assertAlmostEqual(ctrl.dart_width, 0.04, places=5)
+
+    def test_dart_on_curved_edge_preserves_bezier_shape_and_auto_neighbors(self) -> None:
+        """ベジェ曲線および AUTO 端点を含む辺に任意幅ダーツを挿入しても左右曲線と隣接形状が維持されること."""
+        import math
+        from taremin_cloth.pattern.document import NodeKind
+        from taremin_cloth.pattern.geometry import (
+            arc_length_at_t,
+            build_arc_table,
+            evaluate_cubic,
+            point_at_arc_length,
+        )
+
+        piece = self.doc.pieces[self.piece_id]
+        outer = piece.paths[piece.outer_path_id]
+        # 上辺: nodes[2]=(0.1, 0.1) -> nodes[3]=(-0.1, 0.1) を大きく上へ膨らませたベジェ＋AUTO端点にする
+        n2 = outer.nodes[2]
+        n3 = outer.nodes[3]
+        n2.kind = NodeKind.CORNER
+        n2.out_handle = (-0.04, 0.05)
+        n3.kind = NodeKind.AUTO
+        orig_ctrls = outer.get_segment_controls(2)
+        orig_right_ctrls = outer.get_segment_controls(3)
+        table = build_arc_table(*orig_ctrls, steps=64)
+        mid_pt = evaluate_cubic(*orig_ctrls, 0.5)
+        s_mid = arc_length_at_t(table, 0.5)
+        _, t_left_exp = point_at_arc_length(table, s_mid - 0.015)
+        _, t_right_exp = point_at_arc_length(table, s_mid + 0.015)
+
+        self.controller.set_active_tool("DART")
+        self.controller.set_dart_width(0.03)
+        self.assertTrue(self.controller.handle_event(EditorEvent(
+            screen_pos=(0, 0), world_pos=mid_pt, is_press=True, button="LEFT",
+        )))
+        self.assertTrue(self.controller.handle_event(EditorEvent(
+            screen_pos=(0, 0), world_pos=(0.0, 0.03), is_press=True, button="LEFT",
+        )))
+
+        self.assertEqual(len(outer.nodes), 7)
+        # AUTO 端点が CORNER 化されて隣接辺の形状が保たれること
+        self.assertEqual(n3.kind, NodeKind.CORNER)
+        new_right_ctrls = outer.get_segment_controls(6)
+        for u in (0.25, 0.5, 0.75):
+            p_old = evaluate_cubic(*orig_right_ctrls, u)
+            p_new = evaluate_cubic(*new_right_ctrls, u)
+            self.assertLess(math.hypot(p_old[0] - p_new[0], p_old[1] - p_new[1]), 1e-4)
+
+        # 左分割区間 (seg 2) と右分割区間 (seg 5) が元のベジェ曲線上に一致すること
+        seg_left_ctrls = outer.get_segment_controls(2)
+        seg_right_ctrls = outer.get_segment_controls(5)
+        for alpha in (0.25, 0.5, 0.75):
+            p_new_l = evaluate_cubic(*seg_left_ctrls, alpha)
+            p_old_l = evaluate_cubic(*orig_ctrls, alpha * t_left_exp)
+            self.assertLess(math.hypot(p_new_l[0] - p_old_l[0], p_new_l[1] - p_old_l[1]), 1e-4)
+
+            p_new_r = evaluate_cubic(*seg_right_ctrls, alpha)
+            p_old_r = evaluate_cubic(*orig_ctrls, t_right_exp + alpha * (1.0 - t_right_exp))
+            self.assertLess(math.hypot(p_new_r[0] - p_old_r[0], p_new_r[1] - p_old_r[1]), 1e-4)
+
+        # ダーツ両辺は直線、縫合は reverse=True
+        n_left, n_apex, n_right = outer.nodes[3], outer.nodes[4], outer.nodes[5]
+        self.assertIsNone(n_left.out_handle)
+        self.assertIsNone(n_apex.in_handle)
+        self.assertIsNone(n_apex.out_handle)
+        self.assertIsNone(n_right.in_handle)
+        self.assertEqual(len(self.doc.seams), 1)
+        seam = next(iter(self.doc.seams.values()))
+        self.assertTrue(seam.reverse)
+
 
 if __name__ == "__main__":
     unittest.main()

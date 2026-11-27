@@ -111,6 +111,7 @@ def compute_bone_aligned_frame(
     bone_t: float = 0.5,
     bone_angle_deg: float = 0.0,
     surface_offset: float = 0.08,
+    bone_tilt_deg: float = 0.0,
 ) -> tuple[Any, Any, Any, Any, Any]:
     """ボーンの始点・終点からボーン軸平行の平面配置フレーム基底を計算して返す (Blender非依存).
     
@@ -169,6 +170,16 @@ def compute_bone_aligned_frame(
     d = max(0.005, float(surface_offset))
     plane_center = axis_origin + d * normal
 
+    tilt_f = float(bone_tilt_deg)
+    if math.isfinite(tilt_f) and tilt_f != 0.0:
+        tilt_rad = math.radians(tilt_f)
+        cos_t = math.cos(tilt_rad)
+        sin_t = math.sin(tilt_rad)
+        normal_tilted = cos_t * normal + sin_t * ez
+        ez_tilted = -sin_t * normal + cos_t * ez
+        normal = normal_tilted
+        ez = ez_tilted
+
     return (plane_center, ex, normal, ez, axis_origin)
 
 
@@ -199,6 +210,7 @@ def project_2d_points_to_bone_plane(
     bone_angle_deg: float = 0.0,
     surface_offset: float = 0.08,
     pattern_up_angle_deg: float = 0.0,
+    bone_tilt_deg: float = 0.0,
     centroid_2d: Optional[tuple[float, float]] = None,
 ) -> np.ndarray:
     """2D頂点列の重心を差し引いてボーン追従3D平面上のワールド座標列 (N, 3) へ投影する (Blender非依存)."""
@@ -212,6 +224,7 @@ def project_2d_points_to_bone_plane(
         bone_t=bone_t,
         bone_angle_deg=bone_angle_deg,
         surface_offset=surface_offset,
+        bone_tilt_deg=bone_tilt_deg,
     )
     ex_rot, ez_rot = _rotate_plane_axes(ex, ez, pattern_up_angle_deg=pattern_up_angle_deg)
     c2d = np.asarray(centroid_2d, dtype=np.float64) if centroid_2d is not None else np.mean(pts_arr, axis=0)
@@ -282,6 +295,7 @@ def compute_bone_placement_transform(
     bone_angle_deg: float = 0.0,
     surface_offset: float = 0.08,
     pattern_up_angle_deg: float = 0.0,
+    bone_tilt_deg: float = 0.0,
 ) -> tuple[tuple[float, float, float], tuple[float, float, float]]:
     """ボーン情報から Placement 用の (offset_3d, euler_3d) を算出する (Blender非依存)."""
     plane_center, ex, normal, ez, _ = compute_bone_aligned_frame(
@@ -290,6 +304,7 @@ def compute_bone_placement_transform(
         bone_t=bone_t,
         bone_angle_deg=bone_angle_deg,
         surface_offset=surface_offset,
+        bone_tilt_deg=bone_tilt_deg,
     )
     ex_rot, ez_rot = _rotate_plane_axes(ex, ez, pattern_up_angle_deg=pattern_up_angle_deg)
 
@@ -330,6 +345,173 @@ def resolve_seam_bone_wrap_target(
         if pl and pl.target_bone and pl.target_bone in bones:
             return (bones[pl.target_bone], pl)
     return (None, None)
+
+
+def has_explicit_3d_placement(
+    doc: Document,
+    piece_id: str,
+    *,
+    bones: Optional[dict[str, Any]] = None,
+) -> bool:
+    """指定ピースに有効な3D配置（解決可能ボーンまたは非ゼロ移動・回転）が設定されているか返す."""
+    pl = doc.placements.get(piece_id)
+    if pl is None:
+        return False
+    if pl.target_bone:
+        return bool(bones is not None and pl.target_bone in bones)
+    if any(abs(float(v)) > 1e-6 for v in pl.offset_3d):
+        return True
+    if any(abs(float(v)) > 1e-6 for v in pl.euler_3d):
+        return True
+    return False
+
+
+def project_piece_world2d_to_3d(
+    doc: Document,
+    piece_id: str,
+    *,
+    world_pt_2d: tuple[float, float],
+    bones: Optional[dict[str, Any]] = None,
+    centroid_cache: Optional[dict[str, tuple[float, float]]] = None,
+) -> tuple[float, float, float]:
+    """2Dワールド座標上のピース点を実際の3D配置空間座標へ投影する (Blender非依存)."""
+    piece = doc.pieces.get(piece_id)
+    if not piece:
+        return (0.0, 0.0, 0.0)
+
+    local_pt = piece.transform.inverse_apply(world_pt_2d)
+    pl = doc.placements.get(piece_id)
+
+    if centroid_cache is not None and piece_id in centroid_cache:
+        c2d = centroid_cache[piece_id]
+    else:
+        outer = piece.paths.get(piece.outer_path_id)
+        if outer and outer.nodes:
+            c2d = compute_piece_outline_centroid_2d(piece)
+        else:
+            c2d = local_pt
+        if centroid_cache is not None:
+            centroid_cache[piece_id] = c2d
+
+    bone_info = bones.get(pl.target_bone) if (bones and pl and pl.target_bone) else None
+    if bone_info is not None and pl is not None:
+        projected = project_2d_points_to_bone_plane(
+            [local_pt],
+            head_3d=bone_info.head_3d,
+            tail_3d=bone_info.tail_3d,
+            bone_t=pl.bone_t,
+            bone_angle_deg=pl.bone_angle_deg,
+            surface_offset=pl.surface_offset,
+            pattern_up_angle_deg=pl.pattern_up_angle_deg,
+            bone_tilt_deg=pl.bone_tilt_deg,
+            centroid_2d=c2d,
+        )
+        p0 = projected[0]
+        return (float(p0[0]), float(p0[1]), float(p0[2]))
+
+    from .build_types import _euler_to_rotation_matrix
+
+    offset_3d = np.array(pl.offset_3d if pl else (0.0, 0.0, 0.0), dtype=np.float32)
+    euler_3d = pl.euler_3d if pl else (0.0, 0.0, 0.0)
+    R = _euler_to_rotation_matrix(euler_3d)
+    local_3d = np.array([local_pt[0] - c2d[0], 0.0, local_pt[1] - c2d[1]], dtype=np.float32)
+    world = (R @ local_3d) + offset_3d
+    return (float(world[0]), float(world[1]), float(world[2]))
+
+
+def evaluate_seam_3d_reverse(
+    doc: Document,
+    *,
+    chain_a: list[Any],
+    chain_b: list[Any],
+    bones: Optional[dict[str, Any]] = None,
+    centroid_cache: Optional[dict[str, tuple[float, float]]] = None,
+) -> Optional[bool]:
+    """3D配置済みピース同士の端点距離と弦平行度から推奨 reverse (True/False/None) を判定する."""
+    if not chain_a or not chain_b:
+        return None
+
+    end_pids = {
+        chain_a[0].piece_id,
+        chain_a[-1].piece_id,
+        chain_b[0].piece_id,
+        chain_b[-1].piece_id,
+    }
+    if any(not has_explicit_3d_placement(doc, pid, bones=bones) for pid in end_pids):
+        return None
+
+    w_a0, _, _, pts_a0 = doc.evaluate_edge_range_geometry(chain_a[0])
+    _, _, w_a1, pts_a1 = doc.evaluate_edge_range_geometry(chain_a[-1])
+    w_b0, _, _, pts_b0 = doc.evaluate_edge_range_geometry(chain_b[0])
+    _, _, w_b1, pts_b1 = doc.evaluate_edge_range_geometry(chain_b[-1])
+    if not pts_a0 or not pts_a1 or not pts_b0 or not pts_b1:
+        return None
+
+    local_cache: dict[str, tuple[float, float]] = centroid_cache if centroid_cache is not None else {}
+    pa0 = np.asarray(
+        project_piece_world2d_to_3d(
+            doc, chain_a[0].piece_id, world_pt_2d=w_a0, bones=bones, centroid_cache=local_cache
+        ),
+        dtype=np.float64,
+    )
+    pa1 = np.asarray(
+        project_piece_world2d_to_3d(
+            doc, chain_a[-1].piece_id, world_pt_2d=w_a1, bones=bones, centroid_cache=local_cache
+        ),
+        dtype=np.float64,
+    )
+    pb0 = np.asarray(
+        project_piece_world2d_to_3d(
+            doc, chain_b[0].piece_id, world_pt_2d=w_b0, bones=bones, centroid_cache=local_cache
+        ),
+        dtype=np.float64,
+    )
+    pb1 = np.asarray(
+        project_piece_world2d_to_3d(
+            doc, chain_b[-1].piece_id, world_pt_2d=w_b1, bones=bones, centroid_cache=local_cache
+        ),
+        dtype=np.float64,
+    )
+
+    va = pa1 - pa0
+    vb = pb1 - pb0
+    la = float(np.linalg.norm(va))
+    lb = float(np.linalg.norm(vb))
+    if la < 0.01 or lb < 0.01:
+        return None
+
+    # 直交配置（腕袖や襟など）での誤判定を防ぐため、弦方向が一定以上平行でない場合は判定保留
+    ua = va / la
+    ub = vb / lb
+    if abs(float(np.dot(ua, ub))) < 0.5:
+        return None
+
+    d_same = float(np.linalg.norm(pa0 - pb0) + np.linalg.norm(pa1 - pb1))
+    d_flip = float(np.linalg.norm(pa0 - pb1) + np.linalg.norm(pa1 - pb0))
+
+    if d_same < d_flip * 0.70 and (d_flip - d_same) > 0.03:
+        return False
+    if d_flip < d_same * 0.70 and (d_same - d_flip) > 0.03:
+        return True
+    return None
+
+
+def is_seam_likely_twisted_3d(
+    doc: Document,
+    seam: Seam,
+    *,
+    bones: Optional[dict[str, Any]] = None,
+    centroid_cache: Optional[dict[str, tuple[float, float]]] = None,
+) -> bool:
+    """3D配置に基づき現在の縫合向き (seam.reverse) がねじれている可能性が高いか判定する."""
+    rec_rev = evaluate_seam_3d_reverse(
+        doc,
+        chain_a=seam.effective_a(),
+        chain_b=seam.effective_b(),
+        bones=bones,
+        centroid_cache=centroid_cache,
+    )
+    return rec_rev is not None and rec_rev != seam.reverse
 
 
 def flip_bone_name_left_right(bone_name: str) -> str:

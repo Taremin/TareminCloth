@@ -447,6 +447,23 @@ python run_tests.py --ci --granularity auto -j 4
 
 ---
 
+## 🛠 型紙ワークフロー検証＆Blender上アニメーション再生ツール
+
+パターンエディタの既存公式機能のみを用いて実際の衣服（半袖Tシャツ・パンツ・Yシャツ・パーカー）を作図・縫合・3D配置・ビルド・シミュレーション・貫通監査・Quadリメッシュまで実行し、Blender 3Dビューポート＋Nパネル上で1工程ずつアニメーション再生・機能不足（GAP）確認を行えます。エージェントによる作成基準と落とし穴は [エージェントによる型紙エディタ作成ガイド](docs/pattern_editor_agent_guide.md) にまとめています。
+
+```powershell
+# 全4着の工程データ・機能不足レポート・HTMLビューア・APNG を一括生成
+python tools/pattern_workflow_showcase.py --garment all --apng --output scratch/pattern_workflow_showcase
+
+# 生成した記録データを Blender 5.2 GUI 上のNパネル再生プレイヤーで開いて即再生
+python tools/pattern_workflow_showcase.py --garment all --play --autoplay --output scratch/pattern_workflow_showcase
+
+# Blender を直接開いてパネルの「ライブ生成して読込」からインタラクティブに確認する場合
+& "blender.exe" tests/fixtures/bodies/siroino/SiroinoSotai.blend --python tools/blender_workflow_player.py
+```
+
+---
+
 ## 📂 プロジェクト構成
 
 ```
@@ -487,8 +504,16 @@ taremin_cloth/
 │   └── fixtures/bodies/siroino/   # E2E素体 (.blend / コライダーOBJ) + 出所記録 (CC0)
 │   └── fixtures/garments/tshirt/  # Tシャツ型紙OBJ + 縫合JSON + scene.json
 ├── tools/bake_siroino_fixtures.py # 素体OBJ化と型紙生成 (Blender 5.2使用)
+├── docs/
+│   ├── architecture.md          # システム全体構造・GPUデータ設計仕様
+│   ├── algorithms.md            # XPBD物理アルゴリズム・自己衝突・先行研究
+│   ├── hud.md                   # 3Dビューポート HUD 表示指針
+│   └── pattern_editor_agent_guide.md # エージェント向け型紙エディタ作成ガイド
+├── tools/blender_workflow_player.py # Blender Nパネル上での型紙工程アニメ再生ツール
 ├── tools/check_sewing.py          # 縫合対応辺の辺長整合検査 (chains/orphans報告)
 ├── tools/parallel_unittest.py     # 共有キュー + 常駐ワーカーによる並列 unittest ランナー
+├── tools/pattern_workflow/        # 検証用衣服レシピ・録画・Blender/HTML再生基盤
+├── tools/pattern_workflow_showcase.py # 検証用衣服4種の一括検証・レポート生成CLI
 ├── tools/setup_tailored_patterns.py # 新規シーンからの洋裁テスト衣服4着 + 素体コライダー一括構築
 ├── remotion-xpbd/               # GPU XPBD動作原理 explainer動画 (Remotionサブプロジェクト)
 │   ├── src/Main.tsx             # 全14チャプタのタイムライン (130秒)

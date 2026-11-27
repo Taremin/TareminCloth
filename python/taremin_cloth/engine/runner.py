@@ -165,6 +165,7 @@ def begin_simulator_init(obj):
         "seam_cluster_map": cloth_data.seam_cluster_map,
         "thicknesses": cloth_data.thicknesses,
         "curve_parts": cloth_data.curve_parts,
+        "mesh_edge_to_sim_edge": cloth_data.mesh_edge_to_sim_edge,
     }
 
 
@@ -224,12 +225,22 @@ def finalize_simulator_init(obj, sim, state, *, scene=None):
     if state.get("seam_cluster_map"):
         set_seam_cluster_map(obj.name, state["seam_cluster_map"])
 
+    if state.get("mesh_edge_to_sim_edge") is not None:
+        from .cache import set_mesh_edge_to_sim_edge_map
+        set_mesh_edge_to_sim_edge_map(obj.name, state["mesh_edge_to_sim_edge"])
+
     if state.get("curve_parts"):
         from .cache import set_curve_parts_runtime
         set_curve_parts_runtime(obj.name, state["curve_parts"])
 
     cache_rest_positions(obj)
     sync_colliders(sim, sc, cloth_obj=obj)
+    measurer = getattr(sim, "measure_sewing_closure_ratio", None)
+    if callable(measurer):
+        try:
+            measurer(np.ascontiguousarray(pos_2d, dtype=np.float32))
+        except Exception:
+            pass
     sync_cloth_parameters(sim, obj, scene=sc)
 
     if state.get("waypoint_seams"):
@@ -563,6 +574,25 @@ def step_cloth_object(
                 depsgraph = None
 
         sync_colliders(sim, scene, depsgraph=depsgraph, force=force_sync_colliders, cloth_obj=obj)
+
+        # sync_elastic_groups より先に直近座標から縫合結合率を測定し、同フレーム内に待機解除を反映する。
+        # 追加のGPU読戻しなし (coords は前ステップ確定値のキャッシュ)。
+        pos_2d = np.ascontiguousarray(coords.reshape(-1, 3), dtype=np.float32)
+        if settings is not None and bool(getattr(settings, "enable_sewing_priority", False)):
+            updater = getattr(sim, "update_sewing_priority", None)
+            if callable(updater):
+                try:
+                    updater(pos_2d)
+                except Exception:
+                    pass
+        else:
+            measurer = getattr(sim, "measure_sewing_closure_ratio", None)
+            if callable(measurer):
+                try:
+                    measurer(pos_2d)
+                except Exception:
+                    pass
+
         sync_cloth_parameters(sim, obj, scene=scene)
         sync_attachment_pins(sim, obj, scene=scene)
 
@@ -574,17 +604,6 @@ def step_cloth_object(
     else:
         actual_substeps = None
     actual_iters = solver_iterations if solver_iterations is not None else (getattr(settings, "solver_iterations", 1) if settings else 1)
-
-    # 縫合優先モード: 直近座標で結合率を測定し、step 前にラッチ状態を更新する。
-    # 追加のGPU読戻しなし (coords は前ステップ確定値のキャッシュ)。
-    if settings is not None and bool(getattr(settings, "enable_sewing_priority", False)):
-        updater = getattr(sim, "update_sewing_priority", None)
-        if callable(updater):
-            try:
-                pos_2d = np.ascontiguousarray(coords.reshape(-1, 3), dtype=np.float32)
-                updater(pos_2d)
-            except Exception:
-                pass
 
     if use_async:
         sim.step_async(dt=dt, substeps=actual_substeps, solver_iterations=actual_iters)

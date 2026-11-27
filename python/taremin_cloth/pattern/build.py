@@ -294,4 +294,58 @@ def build_garment_mesh_in_place(
         if geom.sewing_edges:
             obj.taremin_cloth.enable_sewing = True
 
+        # 型紙 ElasticBand / Seam.shrink 由来の伸縮グループを非破壊同期（手動作成グループは保護）
+        if hasattr(obj.taremin_cloth, "elastic_groups"):
+            pair_to_mesh_edge_idx = {
+                (min(int(e.vertices[0]), int(e.vertices[1])), max(int(e.vertices[0]), int(e.vertices[1]))): int(e.index)
+                for e in mesh.edges
+            }
+            active_source_ids: set[str] = set()
+            resolved_groups: list[tuple[str, Any, list[int]]] = []
+            for eb in getattr(geom, "elastic_bands", ()):
+                source_key = eb.band_id if eb.band_id.startswith("seam_shrink:") else f"elastic:{eb.band_id}"
+                edge_indices = [
+                    pair_to_mesh_edge_idx[(min(int(u), int(v)), max(int(u), int(v)))]
+                    for (u, v) in eb.edge_vertex_pairs
+                    if (min(int(u), int(v)), max(int(u), int(v))) in pair_to_mesh_edge_idx
+                ]
+                if edge_indices:
+                    active_source_ids.add(source_key)
+                    resolved_groups.append((source_key, eb, edge_indices))
+
+            groups = obj.taremin_cloth.elastic_groups
+            seen_src_ids: set[str] = set()
+            for idx in range(len(groups) - 1, -1, -1):
+                src_id = getattr(groups[idx], "pattern_source_id", "")
+                if src_id:
+                    if src_id not in active_source_ids or src_id in seen_src_ids:
+                        groups.remove(idx)
+                    else:
+                        seen_src_ids.add(src_id)
+
+            existing_by_src = {
+                getattr(g, "pattern_source_id", ""): g
+                for g in groups
+                if getattr(g, "pattern_source_id", "")
+            }
+            for source_key, eb, edge_indices in resolved_groups:
+                grp = existing_by_src.get(source_key)
+                if grp is None:
+                    grp = groups.add()
+                grp.name = eb.name
+                grp.scale = float(eb.scale)
+                grp.stiffness_multiplier = float(eb.stiffness_multiplier)
+                grp.shrink_rate = float(eb.shrink_rate)
+                grp.wait_sewing_closure = float(eb.wait_sewing_closure)
+                grp.enabled = bool(eb.enabled)
+                if len(eb.color) >= 4:
+                    grp.color = tuple(float(c) for c in eb.color[:4])
+                grp.pattern_source_id = source_key
+                grp.set_edge_indices(edge_indices)
+
+            if len(groups) == 0:
+                obj.taremin_cloth.active_elastic_group_index = 0
+            elif obj.taremin_cloth.active_elastic_group_index >= len(groups):
+                obj.taremin_cloth.active_elastic_group_index = len(groups) - 1
+
     return obj

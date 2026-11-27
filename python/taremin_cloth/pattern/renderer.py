@@ -11,6 +11,7 @@ from typing import Any, Optional
 from .cards import format_selection_card_lines
 from .document import Document, NodeKind, NotchKind, NotchSnapKind, PathRole, SeamRouting
 from .editor import EditorController
+from .placement import is_seam_likely_twisted_3d
 from .session import EdgePointPreviewState, NotchPreviewState
 from .geometry import (
     build_arc_table,
@@ -410,6 +411,48 @@ def _append_align_buttons_commands(
             ))
 
 
+def _append_node_kind_buttons_commands(
+    commands: list[DrawCommand],
+    card_fields: dict[str, Any],
+    *,
+    active_kind: NodeKind,
+    theme: ThemeColors,
+) -> None:
+    """単一頂点選択カード用の [Corner][Smooth][Auto] 種別切替ボタングループを描画する."""
+    kind_buttons = (
+        (NodeKind.CORNER, "corner", trans("Corner")),
+        (NodeKind.SMOOTH, "smooth", trans("Smooth")),
+        (NodeKind.AUTO, "auto", trans("Auto")),
+    )
+    for kind_enum, key_suffix, btn_text in kind_buttons:
+        f_rect = card_fields.get(f"node_kind_{key_suffix}")
+        if not f_rect:
+            continue
+        is_active = (kind_enum == active_kind)
+        bg_col = (0.22, 0.45, 0.58, 0.95) if is_active else (0.22, 0.25, 0.30, 0.90)
+        bd_col = (0.35, 0.85, 1.0, 1.0) if is_active else (0.38, 0.45, 0.55, 0.95)
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.RECT,
+            color=bg_col,
+            points=[(f_rect.x, f_rect.y), (f_rect.right, f_rect.top)],
+            filled=True,
+        ))
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.RECT,
+            color=bd_col,
+            points=[(f_rect.x, f_rect.y), (f_rect.right, f_rect.top)],
+            filled=False,
+            width=1.2 if is_active else 1.0,
+        ))
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.TEXT,
+            color=theme.hud_text,
+            points=[(f_rect.x + 6.0, f_rect.y + 3.0)],
+            text=btn_text,
+            font_size=10,
+        ))
+
+
 def build_render_commands(
     doc: Document,
     controller: EditorController,
@@ -731,6 +774,22 @@ def build_render_commands(
                             filled=True,
                         ))
 
+    # 2.45 型紙伸縮バンド (Elastic Bands) のハイライト描画
+    for eb in doc.elastic_bands.values():
+        if not eb.enabled:
+            continue
+        col = tuple(float(c) for c in eb.color[:4]) if len(eb.color) >= 4 else (0.2, 0.7, 1.0, 1.0)
+        for er in eb.edge_ranges:
+            _, _, _, w_pts = doc.evaluate_edge_range_geometry(er, steps=16)
+            if len(w_pts) >= 2:
+                s_pts = [view.world_to_screen(pt) for pt in w_pts]
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.POLYLINE,
+                    color=col,
+                    points=s_pts,
+                    width=2.8,
+                ))
+
     # 2.5 ノッチ (Notches) の描画
     for notch_id, notch in doc.notches.items():
         piece = doc.pieces.get(notch.piece_id)
@@ -769,13 +828,21 @@ def build_render_commands(
     _append_edge_preview_commands(commands, controller, theme=th)
 
     # 3. 縫合線 (Seams) の描画（中心ではなく両端を線で結び、方向性を可視化）
+    bones_map = getattr(controller, "bones", None)
+    seam_centroid_cache: dict[str, tuple[float, float]] = {}
     for seam in doc.seams.values():
         _, _, mismatch = doc.compute_seam_lengths(seam.id)
         is_selected = (seam.id in controller.selection.seam_ids)
+        is_twisted = is_seam_likely_twisted_3d(
+            doc, seam, bones=bones_map, centroid_cache=seam_centroid_cache
+        )
         is_bone_wrap = (seam.routing == SeamRouting.BONE_WRAP)
         if is_selected:
             seam_col = (1.0, 0.85, 0.2, 1.0)
             line_width = 2.5
+        elif is_twisted:
+            seam_col = th.seam_mismatch
+            line_width = 2.2
         elif mismatch > 0.15:
             seam_col = th.seam_mismatch
             line_width = 1.8
@@ -832,20 +899,25 @@ def build_render_commands(
                 ))
 
             # 始点マーカー（小さなドット）でペア0を識別可能にする
-            commands.append(DrawCommand(
-                kind=DrawCommandKind.CIRCLE,
-                color=seam_col,
-                points=[s_a0],
-                radius=3.0,
-                filled=True,
-            ))
-            commands.append(DrawCommand(
-                kind=DrawCommandKind.CIRCLE,
-                color=seam_col,
-                points=[s_b0],
-                radius=3.0,
-                filled=True,
-            ))
+            marker_r = 4.0 if (is_selected or is_twisted) else 3.5
+            for s_marker in (s_a0, s_b0):
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.CIRCLE,
+                    color=seam_col,
+                    points=[s_marker],
+                    radius=marker_r,
+                    filled=True,
+                ))
+                if is_selected or is_twisted:
+                    ring_col = th.seam_mismatch if is_twisted else seam_col
+                    commands.append(DrawCommand(
+                        kind=DrawCommandKind.CIRCLE,
+                        color=ring_col,
+                        points=[s_marker],
+                        radius=marker_r + 2.5,
+                        filled=False,
+                        width=1.4,
+                    ))
 
     # 4. 縫合候補ハイライト (ベジェ曲線サンプリング対応)
     for er in controller.preview_seam_candidates:
@@ -1055,6 +1127,9 @@ def build_render_commands(
         shape_match_ease_is_ratio=getattr(controller, "shape_match_ease_is_ratio", False),
         has_edge_clipboard=bool(clip_dict),
         clipboard_length=clip_dict["length"] if clip_dict else 0.0,
+        bones=bones_map,
+        active_tool_name=controller.active_tool_name,
+        dart_width=getattr(controller, "dart_width", 0.02),
     )
     if card_lines:
         commands.append(DrawCommand(
@@ -1066,7 +1141,8 @@ def build_render_commands(
 
         # スライダー進行バーおよびボーン選択枠の背景描画
         if (
-            not controller.selection.notch_ids
+            controller.active_tool_name != "DART"
+            and not controller.selection.notch_ids
             and not controller.selection.seam_ids
             and not controller.selection.edge_ranges
             and len(controller.selection.piece_ids) >= 1
@@ -1079,6 +1155,7 @@ def build_render_commands(
                     "bone_angle_deg": max(0.0, min(1.0, (pl.bone_angle_deg + 180.0) / 360.0)),
                     "surface_offset": max(0.0, min(1.0, pl.surface_offset / 0.2)),
                     "pattern_up_angle_deg": max(0.0, min(1.0, (pl.pattern_up_angle_deg + 180.0) / 360.0)),
+                    "bone_tilt_deg": max(0.0, min(1.0, (getattr(pl, "bone_tilt_deg", 0.0) + 180.0) / 360.0)),
                 }
                 for f_name, ratio in slider_ratios.items():
                     if f_name in layout.card_fields:
@@ -1103,7 +1180,11 @@ def build_render_commands(
                     ))
 
         # 未選択・下絵あり時のスライダー進行バー背景描画
-        if (not controller.selection.has_any_selection()) and doc.reference_image is not None:
+        if (
+            controller.active_tool_name != "DART"
+            and not controller.selection.has_any_selection()
+            and doc.reference_image is not None
+        ):
             ref_img = doc.reference_image
             ref_slider_ratios = {
                 "ref_opacity": max(0.0, min(1.0, float(ref_img.opacity))),
@@ -1121,15 +1202,25 @@ def build_render_commands(
                         filled=True,
                     ))
 
-        # 複数頂点整列カード時の X / Y 整列ボタングループ描画
+        # ノード種別ボタン（1点選択時）および複数頂点整列カード時の X / Y 整列ボタングループ描画
         if (
-            not controller.selection.notch_ids
+            controller.active_tool_name != "DART"
+            and not controller.selection.notch_ids
             and not controller.selection.seam_ids
             and not controller.selection.edge_ranges
             and not controller.selection.piece_ids
-            and len(summarize_multi_node_info(doc, controller.selection)[0]) >= 2
+            and controller.selection.node_ids
         ):
-            _append_align_buttons_commands(commands, layout.card_fields, theme=th)
+            nodes_info, _ = summarize_multi_node_info(doc, controller.selection)
+            if len(nodes_info) == 1:
+                _append_node_kind_buttons_commands(
+                    commands,
+                    layout.card_fields,
+                    active_kind=nodes_info[0][1].kind,
+                    theme=th,
+                )
+            elif len(nodes_info) >= 2:
+                _append_align_buttons_commands(commands, layout.card_fields, theme=th)
 
         y_cursor = layout.info_card.top - 20.0
         for line in card_lines:
@@ -1144,7 +1235,8 @@ def build_render_commands(
 
         # 角度コンパス (Compass Widget) の描画
         if (
-            not controller.selection.notch_ids
+            controller.active_tool_name != "DART"
+            and not controller.selection.notch_ids
             and not controller.selection.seam_ids
             and not controller.selection.edge_ranges
             and len(controller.selection.piece_ids) >= 1
@@ -1250,6 +1342,8 @@ def build_render_commands(
                 width=1.5,
             ))
             label_map = {
+                "piece_name": trans("Piece"),
+                "dart_width": trans("Dart Width"),
                 "target_edge_length": trans("Resolution"),
                 "layer_id": trans("Layer"),
                 "target_bone": trans("Bone"),
@@ -1257,6 +1351,11 @@ def build_render_commands(
                 "bone_angle_deg": trans("Bone Angle"),
                 "surface_offset": trans("Bone Offset"),
                 "pattern_up_angle_deg": trans("Pattern Up (T)"),
+                "bone_tilt_deg": trans("Bone Tilt"),
+                "node_in_handle_x": trans("In Handle X"),
+                "node_in_handle_y": trans("In Handle Y"),
+                "node_out_handle_x": trans("Out Handle X"),
+                "node_out_handle_y": trans("Out Handle Y"),
                 "offset_3d_x": trans("3D Pos X"),
                 "offset_3d_y": trans("3D Pos Y"),
                 "offset_3d_z": trans("3D Pos Z"),
@@ -1267,6 +1366,12 @@ def build_render_commands(
                 "notch_ratio": trans("Ratio"),
                 "shape_match_ease": trans("Ease"),
                 "seam_match_ease": trans("Ease"),
+                "seam_shrink": trans("Shrink"),
+                "elastic_name": trans("Elastic"),
+                "elastic_scale": trans("Elastic Scale"),
+                "elastic_stiffness": trans("Elastic Stiff"),
+                "elastic_shrink_rate": trans("Shrink Rate"),
+                "elastic_wait_closure": trans("Wait Sewing"),
                 "ref_opacity": trans("Opacity"),
                 "ref_width": trans("Width"),
                 "ref_offset_x": trans("Offset X"),

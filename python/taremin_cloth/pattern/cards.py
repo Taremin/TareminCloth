@@ -5,12 +5,42 @@ from __future__ import annotations
 
 import math
 import os
+from typing import Any, Optional
 
-from .document import Document, NodeKind, PathRole, SeamRouting
+from .document import Document, NodeKind, PathRole, Piece, SeamRouting
+from .geometry import compute_auto_handles
+from .placement import is_seam_likely_twisted_3d
 from .session import SelectionState
 from .transform_ops import summarize_multi_node_info
 from .units import format_cm
 from ..i18n import trans
+
+
+def _resolve_node_display_handles(
+    piece: Piece,
+    node_id: str,
+) -> tuple[Optional[tuple[float, float]], Optional[tuple[float, float]]]:
+    """表示用ハンドルを返す。AUTOノードの場合は現在の実効ハンドルを計算する."""
+    for path in piece.paths.values():
+        nodes = path.nodes
+        n_nodes = len(nodes)
+        for idx, nd in enumerate(nodes):
+            if nd.id != node_id:
+                continue
+            if nd.kind != NodeKind.AUTO or n_nodes < 2:
+                return (nd.in_handle, nd.out_handle)
+            prev_pos = (
+                nodes[(idx - 1) % n_nodes].position
+                if path.closed
+                else nodes[max(0, idx - 1)].position
+            )
+            next_pos = (
+                nodes[(idx + 1) % n_nodes].position
+                if path.closed
+                else nodes[min(n_nodes - 1, idx + 1)].position
+            )
+            return compute_auto_handles(prev_pos, nd.position, next_pos)
+    return (None, None)
 
 
 def _node_kind_label(kind: NodeKind) -> str:
@@ -33,9 +63,16 @@ def format_selection_card_lines(
     shape_match_ease_is_ratio: bool = False,
     has_edge_clipboard: bool = False,
     clipboard_length: float = 0.0,
+    bones: Optional[dict[str, Any]] = None,
+    active_tool_name: str = "SELECT",
+    dart_width: float = 0.02,
 ) -> list[str]:
     """選択中要素（ピース、縫合、ノード、辺等）をHUDカード用のテキスト行リストとして生成する."""
     lines: list[str] = []
+
+    if active_tool_name == "DART":
+        lines.append(f"{trans('Dart Width')}: {format_cm(dart_width)}")
+        return lines
 
     # モードラベル
     if shape_match_mode == "SIMILAR":
@@ -79,7 +116,10 @@ def format_selection_card_lines(
             lines.append(f"{trans('Mismatch')}: {int(round(mismatch * 100))}%")
             dir_str = trans("Reversed") if seam.reverse else trans("Normal")
             lines.append(f"{trans('Direction')}: {dir_str}")
-            lines.append(trans("Press F to flip"))
+            if is_seam_likely_twisted_3d(doc, seam, bones=bones):
+                lines.append(trans("Possible Twist! Press F to flip"))
+            else:
+                lines.append(trans("Press F to flip"))
             lines.append(f"[{trans('Match A -> B (Ctrl+M)')}]")
             lines.append(f"[{trans('Match B -> A (Ctrl+Shift+M)')}]")
             lines.append(f"{trans('Match Mode (O)')}: {mode_label}")
@@ -88,6 +128,7 @@ def format_selection_card_lines(
             lines.append(f"{trans('Ease')}: {ease_str}")
             routing_str = trans("Bone Wrap") if seam.routing == SeamRouting.BONE_WRAP else trans("Direct")
             lines.append(f"{trans('Routing (B)')}: {routing_str}")
+            lines.append(f"{trans('Shrink')}: {int(round(seam.shrink * 100))}%")
             return lines
 
     if selection.edge_ranges:
@@ -148,6 +189,19 @@ def format_selection_card_lines(
             elif path is not None and path.role in (PathRole.INTERNAL, PathRole.HOLE) and path.closed:
                 hole_lbl = trans("Hole: ON (H)") if path.role == PathRole.HOLE else trans("Hole: OFF (H)")
                 lines.append(f"[{hole_lbl}]")
+            else:
+                lines.append("")
+
+            active_band = doc.find_elastic_band_for_edge(er)
+            if active_band is None:
+                lines.append(f"[{trans('Add Elastic Band')}]")
+            else:
+                lines.append(f"[{trans('Remove Elastic Band')}]")
+                lines.append(f"{trans('Elastic')}: {active_band.name}")
+                lines.append(f"{trans('Elastic Scale')}: {int(round(active_band.scale * 100))}%")
+                lines.append(f"{trans('Elastic Stiff')}: {active_band.stiffness_multiplier:.3f}x")
+                lines.append(f"{trans('Shrink Rate')}: {int(round(active_band.shrink_rate * 100))}%")
+                lines.append(f"{trans('Wait Sewing')}: {int(round(active_band.wait_sewing_closure * 100))}%")
             return lines
 
     # ピース非選択時のノード選択（1点 / 複数点）
@@ -155,9 +209,20 @@ def format_selection_card_lines(
         nodes_info, (bbox_w, bbox_h) = summarize_multi_node_info(doc, selection)
         if len(nodes_info) == 1:
             piece, nd, w_pos = nodes_info[0]
+            disp_in, disp_out = _resolve_node_display_handles(piece, nd.id)
+            in_x = format_cm(disp_in[0]) if disp_in is not None else trans("None")
+            in_y = format_cm(disp_in[1]) if disp_in is not None else trans("None")
+            out_x = format_cm(disp_out[0]) if disp_out is not None else trans("None")
+            out_y = format_cm(disp_out[1]) if disp_out is not None else trans("None")
             lines.append(f"{trans('Node')}: {piece.name}")
             lines.append(f"{trans('Pos')}: ({format_cm(w_pos[0])}, {format_cm(w_pos[1])})")
             lines.append(f"{trans('Kind (C)')}: {_node_kind_label(nd.kind)}")
+            lines.append("")  # 行3: NodeKind [Corner][Smooth][Auto] ボタン枠用スペース
+            lines.append(f"{trans('In Handle X')}: {in_x}")
+            lines.append(f"{trans('In Handle Y')}: {in_y}")
+            lines.append(f"{trans('Out Handle X')}: {out_x}")
+            lines.append(f"{trans('Out Handle Y')}: {out_y}")
+            lines.append(f"[{trans('Reset Handles')}]")
             lines.append(trans("G: Move / X: Delete"))
             return lines
         if len(nodes_info) >= 2:
@@ -214,6 +279,8 @@ def format_selection_card_lines(
             lines.append(f"{trans('Bone Offset')}: {format_cm(offset_val)}")
             up_angle_val = pl.pattern_up_angle_deg if pl else 0.0
             lines.append(f"{trans('Pattern Up (T)')}: {int(round(up_angle_val))}°")
+            tilt_val = getattr(pl, "bone_tilt_deg", 0.0) if pl else 0.0
+            lines.append(f"{trans('Bone Tilt')}: {int(round(tilt_val))}°")
             if not (pl and pl.target_bone):
                 ox, oy, oz = pl.offset_3d if pl else (0.0, 0.0, 0.0)
                 rx, ry, rz = pl.euler_3d if pl else (0.0, 0.0, 0.0)
@@ -249,6 +316,7 @@ def format_selection_card_lines(
             angle_str = fmt_uniform([pl.bone_angle_deg if pl else 0.0 for pl in pls], lambda v: f"{int(v)}°")
             offset_str = fmt_uniform([pl.surface_offset if pl else 0.08 for pl in pls], format_cm)
             up_str = fmt_uniform([pl.pattern_up_angle_deg if pl else 0.0 for pl in pls], lambda v: f"{int(round(v))}°")
+            tilt_str = fmt_uniform([getattr(pl, "bone_tilt_deg", 0.0) if pl else 0.0 for pl in pls], lambda v: f"{int(round(v))}°")
 
             lines.append(f"{trans('Pieces')}: {len(selected_pieces)} {trans('selected')}")
             lines.append(f"{trans('Nodes')}: {total_nodes}")
@@ -259,6 +327,7 @@ def format_selection_card_lines(
             lines.append(f"{trans('Bone Angle')}: {angle_str}")
             lines.append(f"{trans('Bone Offset')}: {offset_str}")
             lines.append(f"{trans('Pattern Up (T)')}: {up_str}")
+            lines.append(f"{trans('Bone Tilt')}: {tilt_str}")
             all_nonbone = all(not (pl and pl.target_bone) for pl in pls)
             if all_nonbone:
                 ox_str = fmt_uniform([pl.offset_3d[0] if pl else 0.0 for pl in pls], format_cm)

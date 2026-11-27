@@ -315,6 +315,67 @@ class TestRecordingOptions(unittest.TestCase):
             _prev_elastic_multipliers.pop("TestCloth_Elastic31", None)
             _prev_string_scales.pop("TestCloth_Elastic31", None)
 
+    def test_sync_elastic_groups_mesh_edge_map_and_closure_wait_and_rate(self):
+        """sync_elastic_groups が mesh_edge_to_sim_edge 変換・縫合待機閾値・可変速度補間を行うこと"""
+        from taremin_cloth.engine.params import sync_elastic_groups
+        from taremin_cloth.engine.cache import (
+            _mesh_edge_to_sim_edge_maps,
+            _prev_elastic_scales,
+            _prev_elastic_multipliers,
+        )
+
+        scale_calls = []
+        mult_calls = []
+        closure_state = {"val": 0.40}
+
+        class MockSim:
+            def get_sewing_closure_ratio(self):
+                return closure_state["val"]
+
+            def set_edge_rest_length_scales(self, idx_arr, scales_arr):
+                scale_calls.append((idx_arr.tolist(), scales_arr.tolist()))
+
+            def set_edge_stiffness_multipliers(self, idx_arr, mult_arr):
+                mult_calls.append((idx_arr.tolist(), mult_arr.tolist()))
+
+        class MockGroup:
+            def __init__(self):
+                self.scale = 0.60
+                self.stiffness_multiplier = 0.05
+                self.shrink_rate = 0.10
+                self.wait_sewing_closure = 0.85
+                self.enabled = True
+
+            def get_edge_indices(self):
+                return [10, 11]
+
+        sim = MockSim()
+        grp = MockGroup()
+        obj_name = "TestCloth_ElasticMapWait"
+        obj = SimpleNamespace(
+            name=obj_name,
+            taremin_cloth=SimpleNamespace(elastic_groups=[grp]),
+        )
+        _mesh_edge_to_sim_edge_maps[obj_name] = {10: 2, 11: 3}
+
+        try:
+            # closure=0.40 < 0.85: 待機中のため sim_edge=[2, 3] に scale=1.0, mult=1.0
+            sync_elastic_groups(sim, obj)
+            self.assertEqual(scale_calls[-1][0], [2, 3])
+            np.testing.assert_allclose(scale_calls[-1][1], [1.0, 1.0], rtol=1e-5)
+            np.testing.assert_allclose(mult_calls[-1][1], [1.0, 1.0], rtol=1e-5)
+
+            # closure=0.90 >= 0.85: 収縮開始 -> 1.0 + (0.6 - 1.0) * 0.10 = 0.96, mult=0.05
+            closure_state["val"] = 0.90
+            sync_elastic_groups(sim, obj)
+            self.assertEqual(scale_calls[-1][0], [2, 3])
+            np.testing.assert_allclose(scale_calls[-1][1], [0.96, 0.96], rtol=1e-5)
+            np.testing.assert_allclose(mult_calls[-1][1], [0.05, 0.05], rtol=1e-5)
+        finally:
+            _mesh_edge_to_sim_edge_maps.pop(obj_name, None)
+            _prev_elastic_scales.pop(obj_name, None)
+            _prev_elastic_multipliers.pop(obj_name, None)
+
     def test_joint_weight_threshold_to_min_blend_conversion(self):
         """joint_weight_threshold (0.5〜0.99) が最小第2ウェイトへ単調逆変換されること"""
         from taremin_cloth.engine.sdf_baker import (

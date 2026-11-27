@@ -26,7 +26,9 @@ from .placement import (
     compute_bone_aligned_frame,
     compute_piece_outline_centroid_2d,
     compute_tubular_waypoints_for_pair,
+    is_seam_likely_twisted_3d,
     project_2d_points_to_bone_plane,
+    project_piece_world2d_to_3d,
     resolve_seam_bone_wrap_target,
 )
 from .renderer import DrawCommandKind, build_render_commands
@@ -373,44 +375,13 @@ class PatternCanvasRenderer:
         centroid_cache: dict[str, tuple[float, float]],
     ) -> tuple[float, float, float]:
         """2Dワールド座標上のピース点を実際の3D配置空間座標へ投影する."""
-        import numpy as np
-
-        doc = self.controller.doc
-        piece = doc.pieces.get(piece_id)
-        if not piece:
-            return (0.0, 0.0, 0.0)
-        local_pt = piece.transform.inverse_apply(world_pt_2d)
-        pl = doc.placements.get(piece_id)
-
-        if piece_id not in centroid_cache:
-            outer = piece.paths.get(piece.outer_path_id)
-            if outer and outer.nodes:
-                centroid_cache[piece_id] = compute_piece_outline_centroid_2d(piece)
-            else:
-                centroid_cache[piece_id] = local_pt
-
-        bone_info = bone_map.get(pl.target_bone) if (pl and pl.target_bone) else None
-        if bone_info is not None and pl is not None:
-            projected = project_2d_points_to_bone_plane(
-                [local_pt],
-                head_3d=bone_info.head_3d,
-                tail_3d=bone_info.tail_3d,
-                bone_t=pl.bone_t,
-                bone_angle_deg=pl.bone_angle_deg,
-                surface_offset=pl.surface_offset,
-                pattern_up_angle_deg=pl.pattern_up_angle_deg,
-                centroid_2d=centroid_cache[piece_id],
-            )
-            p0 = projected[0]
-            return (float(p0[0]), float(p0[1]), float(p0[2]))
-
-        cx, cy = centroid_cache[piece_id]
-        offset_3d = np.array(pl.offset_3d if pl else (0.0, 0.0, 0.0), dtype=np.float32)
-        euler_3d = pl.euler_3d if pl else (0.0, 0.0, 0.0)
-        R = _euler_to_rotation_matrix(euler_3d)
-        local_3d = np.array([local_pt[0] - cx, 0.0, local_pt[1] - cy], dtype=np.float32)
-        world = (R @ local_3d) + offset_3d
-        return (float(world[0]), float(world[1]), float(world[2]))
+        return project_piece_world2d_to_3d(
+            self.controller.doc,
+            piece_id,
+            world_pt_2d=world_pt_2d,
+            bones=bone_map,
+            centroid_cache=centroid_cache,
+        )
 
     def draw_callback_3d(self, context) -> None:
         """3D空間上のリアルタイム配置プレビューおよびPick Boneボーンオーバーレイを描画する."""
@@ -473,6 +444,7 @@ class PatternCanvasRenderer:
                             bone_t=pl.bone_t,
                             bone_angle_deg=pl.bone_angle_deg,
                             surface_offset=pl.surface_offset,
+                            bone_tilt_deg=pl.bone_tilt_deg,
                         )
 
                         # 2.1 ボーン主軸線 (head -> tail)
@@ -522,6 +494,7 @@ class PatternCanvasRenderer:
                                 bone_angle_deg=pl.bone_angle_deg,
                                 surface_offset=pl.surface_offset,
                                 pattern_up_angle_deg=pl.pattern_up_angle_deg,
+                                bone_tilt_deg=pl.bone_tilt_deg,
                                 centroid_2d=c2d,
                             )
                             poly_3d = [(float(p[0]), float(p[1]), float(p[2])) for p in world_3d]
@@ -598,8 +571,9 @@ class PatternCanvasRenderer:
                         preview_seams.append(seam)
                         seen_seam_ids.add(sid)
 
+            centroid_cache: dict[str, tuple[float, float]] = {}
+
             if preview_seams:
-                centroid_cache: dict[str, tuple[float, float]] = {}
                 for seam in preview_seams:
                     bone_info, pl_ref = resolve_seam_bone_wrap_target(doc, seam, bones=bone_map)
                     if bone_info is None or pl_ref is None:
@@ -614,19 +588,38 @@ class PatternCanvasRenderer:
                             )
 
                     w_a0, w_a_mid, w_a1, w_b0, w_b_mid, w_b1 = doc.get_seam_geometry(seam)
+                    is_twisted = is_seam_likely_twisted_3d(
+                        doc, seam, bones=bone_map, centroid_cache=centroid_cache
+                    )
                     shader.bind()
                     gpu.state.line_width_set(2.5)
-                    shader.uniform_float("color", (1.0, 0.6, 0.15, 0.95))
+                    shader.uniform_float(
+                        "color",
+                        (1.0, 0.25, 0.2, 0.95) if is_twisted else (1.0, 0.6, 0.15, 0.95),
+                    )
 
-                    for pt_a_2d, pt_b_2d in ((w_a0, w_b0), (w_a_mid, w_b_mid), (w_a1, w_b1)):
+                    eff_a = seam.effective_a()
+                    eff_b = seam.effective_b()
+                    if not eff_a or not eff_b:
+                        continue
+                    pids_a = (eff_a[0].piece_id, eff_a[len(eff_a) // 2].piece_id, eff_a[-1].piece_id)
+                    mid_pid_b = eff_b[len(eff_b) // 2].piece_id
+                    if seam.reverse:
+                        pids_b = (eff_b[-1].piece_id, mid_pid_b, eff_b[0].piece_id)
+                    else:
+                        pids_b = (eff_b[0].piece_id, mid_pid_b, eff_b[-1].piece_id)
+
+                    for pid_a, pid_b, pt_a_2d, pt_b_2d in zip(
+                        pids_a, pids_b, (w_a0, w_a_mid, w_a1), (w_b0, w_b_mid, w_b1)
+                    ):
                         v_a_3d = self._project_world2d_point_to_3d(
-                            seam.a.piece_id,
+                            pid_a,
                             pt_a_2d,
                             bone_map=bone_map,
                             centroid_cache=centroid_cache,
                         )
                         v_b_3d = self._project_world2d_point_to_3d(
-                            seam.b.piece_id,
+                            pid_b,
                             pt_b_2d,
                             bone_map=bone_map,
                             centroid_cache=centroid_cache,
@@ -651,6 +644,47 @@ class PatternCanvasRenderer:
                             {"pos": loop_pts}
                         )
                         batch_tube.draw(shader)
+
+            # 4. 選択中の DIRECT 縫合におけるねじれ警告ライン描画
+            twisted_pts: list[tuple[float, float, float]] = []
+            for sid in self.controller.selection.seam_ids:
+                seam = doc.seams.get(sid)
+                if not seam or seam.routing == SeamRouting.BONE_WRAP:
+                    continue
+                if not is_seam_likely_twisted_3d(doc, seam, bones=bone_map):
+                    continue
+                try:
+                    w_a0, _, w_a1, w_b0, _, w_b1 = doc.get_seam_geometry(seam)
+                except Exception:
+                    continue
+                eff_a = seam.effective_a()
+                eff_b = seam.effective_b()
+                if not eff_a or not eff_b:
+                    continue
+                pid_a0 = eff_a[0].piece_id
+                pid_a1 = eff_a[-1].piece_id
+                pid_b0 = eff_b[-1].piece_id if seam.reverse else eff_b[0].piece_id
+                pid_b1 = eff_b[0].piece_id if seam.reverse else eff_b[-1].piece_id
+                p_a0 = self._project_world2d_point_to_3d(
+                    pid_a0, w_a0, bone_map=bone_map, centroid_cache=centroid_cache
+                )
+                p_b0 = self._project_world2d_point_to_3d(
+                    pid_b0, w_b0, bone_map=bone_map, centroid_cache=centroid_cache
+                )
+                p_a1 = self._project_world2d_point_to_3d(
+                    pid_a1, w_a1, bone_map=bone_map, centroid_cache=centroid_cache
+                )
+                p_b1 = self._project_world2d_point_to_3d(
+                    pid_b1, w_b1, bone_map=bone_map, centroid_cache=centroid_cache
+                )
+                twisted_pts.extend([p_a0, p_b0, p_a1, p_b1])
+
+            if twisted_pts:
+                shader.bind()
+                gpu.state.line_width_set(2.5)
+                shader.uniform_float("color", (1.0, 0.25, 0.2, 0.95))
+                batch_twist = batch_for_shader(shader, 'LINES', {"pos": twisted_pts})
+                batch_twist.draw(shader)
 
             gpu.state.line_width_set(1.0)
         finally:

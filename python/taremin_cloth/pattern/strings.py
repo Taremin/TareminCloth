@@ -27,7 +27,7 @@ TOOL_GUIDES: dict[str, str] = {
     "NOTCH": "Click edge to add notch / Alt: Free pos / Esc: Cancel",
     "SPLIT_EDGE": "Click edge to split / Alt: Free pos / Esc: Cancel",
     "CUT": "Drag cut line across boundary twice / Esc: Cancel",
-    "DART": "Click edge, then click dart apex / Esc: Cancel",
+    "DART": "Click edge, then click dart apex / [-/+]: Width / Esc: Cancel",
     "SEW": "Click two edges to sew / Shift: Chain / Alt: Full edge / F: Flip / B: Bone Wrap",
 }
 

@@ -10,14 +10,18 @@ from typing import Any, Optional
 from .document import (
     Document,
     EdgeRange,
+    ElasticBand,
     Node,
+    NodeKind,
     Path,
     PathRole,
+    Piece,
     Placement,
     ReferenceImage,
     SeamRouting,
     normalize_angle_deg,
 )
+from .geometry import compute_auto_handles
 from .history import HistoryManager
 from .ids import new_id
 from .session import EdgePointPreviewState, NotchPreviewState, SelectionState, SnapSettings, ViewTransform2D
@@ -107,7 +111,69 @@ def _extract_event_char(event: EditorEvent, *, allowed_chars: Optional[str] = No
     return char
 
 
+_SPECIAL_NON_TEXT_KEYS: frozenset[str] = frozenset({
+    "LEFT_SHIFT", "RIGHT_SHIFT", "SHIFT",
+    "LEFT_CTRL", "RIGHT_CTRL", "CTRL",
+    "LEFT_ALT", "RIGHT_ALT", "ALT",
+    "OSKEY", "CAPSLOCK", "TAB", "ESC", "ESCAPE",
+    "RET", "RETURN", "ENTER", "NUMPAD_ENTER",
+    "BACK_SPACE", "BACKSPACE", "DEL", "DELETE",
+    "LEFT_ARROW", "RIGHT_ARROW", "UP_ARROW", "DOWN_ARROW",
+    "HOME", "END", "PAGE_UP", "PAGE_DOWN", "INSERT",
+})
+
+
+_TEXT_KEY_CHAR_MAP: dict[str, str] = {
+    "ZERO": "0", "ONE": "1", "TWO": "2", "THREE": "3", "FOUR": "4",
+    "FIVE": "5", "SIX": "6", "SEVEN": "7", "EIGHT": "8", "NINE": "9",
+    "NUMPAD_0": "0", "NUMPAD_1": "1", "NUMPAD_2": "2", "NUMPAD_3": "3", "NUMPAD_4": "4",
+    "NUMPAD_5": "5", "NUMPAD_6": "6", "NUMPAD_7": "7", "NUMPAD_8": "8", "NUMPAD_9": "9",
+    "PERIOD": ".", "NUMPAD_PERIOD": ".",
+    "COMMA": ",",
+    "PLUS": "+", "NUMPAD_PLUS": "+",
+    "NUMPAD_SLASH": "/", "SLASH": "/",
+    "NUMPAD_ASTERIX": "*",
+}
+
+
+def _extract_text_event_char(event: EditorEvent) -> Optional[str]:
+    """テキスト入力（ピース名リネーム等）向けにイベントから1文字を抽出する."""
+    if event.ctrl or event.alt:
+        return None
+    k = event.key.upper() if event.key else ""
+    if k in _SPECIAL_NON_TEXT_KEYS:
+        return None
+    if event.unicode:
+        if all(ch.isprintable() and ord(ch) >= 32 for ch in event.unicode):
+            return event.unicode
+        return None
+    if not k:
+        return None
+    if k == "SPACE":
+        return " "
+    if k in ("MINUS", "NUMPAD_MINUS"):
+        return "_" if event.shift else "-"
+    if k == "UNDERSCORE":
+        return "_"
+    if k in _TEXT_KEY_CHAR_MAP:
+        return _TEXT_KEY_CHAR_MAP[k]
+    if len(event.key) == 1 and event.key.isprintable() and ord(event.key) >= 32:
+        return event.key if event.shift else event.key.lower() if event.key.isalpha() else event.key
+    return None
+
+
 NOTCH_CARD_FIELDS: tuple[str, ...] = ("notch_from_start", "notch_ratio")
+NODE_CARD_FIELDS: tuple[str, ...] = (
+    "node_kind",
+    "node_kind_corner",
+    "node_kind_smooth",
+    "node_kind_auto",
+    "node_in_handle_x",
+    "node_in_handle_y",
+    "node_out_handle_x",
+    "node_out_handle_y",
+    "node_reset_handles",
+)
 PIECE_CARD_FIELDS: tuple[str, ...] = (
     "target_edge_length",
     "layer_id",
@@ -116,6 +182,7 @@ PIECE_CARD_FIELDS: tuple[str, ...] = (
     "bone_angle_deg",
     "surface_offset",
     "pattern_up_angle_deg",
+    "bone_tilt_deg",
 )
 
 PIECE_NONBONE_CARD_FIELDS: tuple[str, ...] = (
@@ -193,6 +260,7 @@ class EditorController:
         self.request_close: bool = False
         self.editing_field: Optional[str] = None
         self.editing_buffer: str = ""
+        self.dart_width: float = 0.02
         self.transform_session: Optional[TransformModalSession] = None
         self._last_world_pos: Optional[tuple[float, float]] = None
 
@@ -389,6 +457,100 @@ class EditorController:
         """未選択かつ下絵画像設定済み時の下絵調整カードを表示・操作すべき状態か判定する."""
         return (not self.selection.has_any_selection()) and (self.doc.reference_image is not None)
 
+    def _is_single_node_card_mode(self) -> bool:
+        """単一頂点カードを表示・操作すべき選択状態か判定する."""
+        return (
+            not self.selection.notch_ids
+            and not self.selection.seam_ids
+            and not self.selection.edge_ranges
+            and not self.selection.piece_ids
+            and len(self.selection.node_ids) == 1
+        )
+
+    def _find_single_selected_node(self) -> Optional[tuple[Piece, Path, int, Node]]:
+        """単一選択中のノードについて (Piece, Path, node_idx, Node) を返す."""
+        if len(self.selection.node_ids) != 1:
+            return None
+        target_nid = next(iter(self.selection.node_ids))
+        for piece in self.doc.pieces.values():
+            for path in piece.paths.values():
+                for idx, nd in enumerate(path.nodes):
+                    if nd.id == target_nid:
+                        return (piece, path, idx, nd)
+        return None
+
+    def set_dart_width(self, width_m: float) -> None:
+        """ダーツ開口幅 (m) を [0.002, 0.30] の範囲に設定して DartTool と同期する."""
+        clamped = max(0.002, min(0.30, float(width_m)))
+        self.dart_width = clamped
+        dart_tool = self.tools.get("DART")
+        if dart_tool is not None and hasattr(dart_tool, "default_width"):
+            dart_tool.default_width = clamped
+        self.is_dirty = True
+
+    def set_selected_node_kind(self, target_kind: NodeKind) -> bool:
+        """単一選択ノードの種別を指定された NodeKind へ変更する."""
+        found = self._find_single_selected_node()
+        if not found:
+            return False
+        _, path, idx, nd = found
+        if nd.kind == target_kind:
+            return False
+        before_doc = self.doc.clone()
+        nd.kind = target_kind
+        if target_kind == NodeKind.AUTO:
+            nd.in_handle = None
+            nd.out_handle = None
+        elif target_kind == NodeKind.SMOOTH:
+            n_nodes = len(path.nodes)
+            if nd.in_handle is None and nd.out_handle is None:
+                if n_nodes >= 2:
+                    prev_pos = path.nodes[(idx - 1) % n_nodes].position if path.closed else path.nodes[max(0, idx - 1)].position
+                    next_pos = path.nodes[(idx + 1) % n_nodes].position if path.closed else path.nodes[min(n_nodes - 1, idx + 1)].position
+                    in_h, out_h = compute_auto_handles(prev_pos, nd.position, next_pos)
+                    nd.in_handle = in_h
+                    nd.out_handle = out_h
+            elif nd.in_handle is not None and nd.out_handle is None:
+                nd.out_handle = (-nd.in_handle[0], -nd.in_handle[1])
+            elif nd.out_handle is not None and nd.in_handle is None:
+                nd.in_handle = (-nd.out_handle[0], -nd.out_handle[1])
+            elif nd.in_handle is not None and nd.out_handle is not None:
+                tx = nd.out_handle[0] - nd.in_handle[0]
+                ty = nd.out_handle[1] - nd.in_handle[1]
+                t_len = math.hypot(tx, ty)
+                if t_len > 1e-9:
+                    ux, uy = tx / t_len, ty / t_len
+                    len_in = math.hypot(nd.in_handle[0], nd.in_handle[1])
+                    len_out = math.hypot(nd.out_handle[0], nd.out_handle[1])
+                    nd.in_handle = (-len_in * ux, -len_in * uy)
+                    nd.out_handle = (len_out * ux, len_out * uy)
+                elif n_nodes >= 2:
+                    prev_pos = path.nodes[(idx - 1) % n_nodes].position if path.closed else path.nodes[max(0, idx - 1)].position
+                    next_pos = path.nodes[(idx + 1) % n_nodes].position if path.closed else path.nodes[min(n_nodes - 1, idx + 1)].position
+                    in_h, out_h = compute_auto_handles(prev_pos, nd.position, next_pos)
+                    nd.in_handle = in_h
+                    nd.out_handle = out_h
+        self._record_doc_change(description="Set Node Kind", before_doc=before_doc)
+        self.is_dirty = True
+        return True
+
+    def reset_selected_node_handles(self) -> bool:
+        """単一選択ノードの前後ハンドルをクリアする."""
+        found = self._find_single_selected_node()
+        if not found:
+            return False
+        _, _, _, nd = found
+        if nd.in_handle is None and nd.out_handle is None and nd.kind == NodeKind.CORNER:
+            return False
+        before_doc = self.doc.clone()
+        if nd.kind == NodeKind.AUTO:
+            nd.kind = NodeKind.CORNER
+        nd.in_handle = None
+        nd.out_handle = None
+        self._record_doc_change(description="Reset Node Handles", before_doc=before_doc)
+        self.is_dirty = True
+        return True
+
     def set_reference_image(
         self,
         ref: Optional[ReferenceImage],
@@ -491,7 +653,11 @@ class EditorController:
                 self.editing_buffer = self.editing_buffer[:-1]
                 self.is_dirty = True
                 return True
-            char = _extract_event_char(event)
+            char = (
+                _extract_text_event_char(event)
+                if self.editing_field in ("piece_name", "elastic_name")
+                else _extract_event_char(event)
+            )
             if char is not None:
                 self.editing_buffer += char
                 self.is_dirty = True
@@ -612,6 +778,10 @@ class EditorController:
                                 # 1px で 1.0度 (感度: 1.0)
                                 new_val = self.slide_start_val + dx * 1.0 * shift_mod
                                 pl.pattern_up_angle_deg = normalize_angle_deg(new_val)
+                            elif self.sliding_field == "bone_tilt_deg":
+                                # 1px で 1.0度 (感度: 1.0)
+                                new_val = self.slide_start_val + dx * 1.0 * shift_mod
+                                pl.bone_tilt_deg = normalize_angle_deg(new_val)
                             elif self.sliding_field == "surface_offset":
                                 # 100px で 0.1m = 10cm (感度: 0.001)
                                 new_val = self.slide_start_val + dx * 0.001 * shift_mod
@@ -676,6 +846,8 @@ class EditorController:
                             self.editing_buffer = f"{int(pl.bone_angle_deg)}"
                         elif field == "pattern_up_angle_deg":
                             self.editing_buffer = f"{int(round(pl.pattern_up_angle_deg))}"
+                        elif field == "bone_tilt_deg":
+                            self.editing_buffer = f"{int(round(getattr(pl, 'bone_tilt_deg', 0.0)))}"
                         elif field == "surface_offset":
                             self.editing_buffer = f"{m_to_cm(pl.surface_offset):.1f}"
                         elif field in ("offset_3d_x", "offset_3d_y", "offset_3d_z"):
@@ -735,7 +907,7 @@ class EditorController:
                 return True
 
         # マウスクリック時のHUD 5領域（ボタン・レール・カード入力）ヒットテスト
-        if event.is_press and event.button == "LEFT":
+        if is_mouse_action and event.is_press and event.button == "LEFT":
             self.status_message = ""
             from .layout import compute_hud_layout
             layout = compute_hud_layout(
@@ -766,7 +938,7 @@ class EditorController:
             is_piece_card_mode = self._is_piece_card_mode()
 
             # コンパス領域クリック判定
-            if is_piece_card_mode and layout.compass_rect.contains(px, py):
+            if self.active_tool_name != "DART" and is_piece_card_mode and layout.compass_rect.contains(px, py):
                 self.is_dragging_compass = True
                 self.drag_compass_before_doc = self.doc.clone()
                 cx = layout.compass_rect.x + layout.compass_rect.w * 0.5
@@ -784,7 +956,14 @@ class EditorController:
                 return True
 
             # 情報カード内のインライン編集可能フィールド
-            if self.selection.notch_ids and layout.info_card.contains(px, py):
+            if self.active_tool_name == "DART" and layout.info_card.contains(px, py):
+                dw_rect = layout.card_fields.get("dart_width")
+                if dw_rect and dw_rect.contains(px, py):
+                    self.editing_field = "dart_width"
+                    self.editing_buffer = f"{m_to_cm(self.dart_width):.1f}"
+                    self.is_dirty = True
+                    return True
+            elif self.selection.notch_ids and layout.info_card.contains(px, py):
                 nid = next(iter(self.selection.notch_ids))
                 notch = self.doc.notches.get(nid)
                 if notch:
@@ -807,6 +986,13 @@ class EditorController:
                 first_pid = self.selection.get_active_piece_id()
                 p = self.doc.pieces.get(first_pid) if first_pid else None
                 if p and first_pid:
+                    if len(self.selection.piece_ids) == 1:
+                        pn_rect = layout.card_fields.get("piece_name")
+                        if pn_rect and pn_rect.contains(px, py):
+                            self.editing_field = "piece_name"
+                            self.editing_buffer = p.name
+                            self.is_dirty = True
+                            return True
                     pl = self._get_or_create_placement(first_pid)
                     has_target_bone = any(
                         (pl_i := self.doc.placements.get(pid)) is not None and bool(pl_i.target_bone)
@@ -857,6 +1043,7 @@ class EditorController:
                             "bone_angle_deg",
                             "surface_offset",
                             "pattern_up_angle_deg",
+                            "bone_tilt_deg",
                             "offset_3d_x",
                             "offset_3d_y",
                             "offset_3d_z",
@@ -875,6 +1062,8 @@ class EditorController:
                                 self.slide_start_val = pl.bone_angle_deg
                             elif field_name == "pattern_up_angle_deg":
                                 self.slide_start_val = pl.pattern_up_angle_deg
+                            elif field_name == "bone_tilt_deg":
+                                self.slide_start_val = getattr(pl, "bone_tilt_deg", 0.0)
                             elif field_name == "surface_offset":
                                 self.slide_start_val = pl.surface_offset
                             elif field_name in ("offset_3d_x", "offset_3d_y", "offset_3d_z"):
@@ -903,6 +1092,7 @@ class EditorController:
                     "seam_match_flip_curvature",
                     "seam_match_ease",
                     "seam_routing",
+                    "seam_shrink",
                 ):
                     f_rect = layout.card_fields.get(f_name)
                     if f_rect and f_rect.contains(px, py):
@@ -930,6 +1120,13 @@ class EditorController:
                             self.is_dirty = True
                         elif f_name == "seam_routing":
                             self.toggle_selected_seams_routing()
+                        elif f_name == "seam_shrink":
+                            sid = next(iter(self.selection.seam_ids), None)
+                            seam = self.doc.seams.get(sid) if sid else None
+                            if seam is not None:
+                                self.editing_field = "seam_shrink"
+                                self.editing_buffer = f"{int(round(seam.shrink * 100))}%"
+                                self.is_dirty = True
                         return True
 
             elif self.selection.edge_ranges and layout.info_card.contains(px, py):
@@ -946,6 +1143,12 @@ class EditorController:
                     "shape_match_ease",
                     "edge_match_seam",
                     "edge_toggle_hole",
+                    "edge_elastic_toggle",
+                    "elastic_name",
+                    "elastic_scale",
+                    "elastic_stiffness",
+                    "elastic_shrink_rate",
+                    "elastic_wait_closure",
                 ):
                     f_rect = layout.card_fields.get(f_name)
                     if f_rect and f_rect.contains(px, py):
@@ -965,6 +1168,37 @@ class EditorController:
                         elif f_name == "edge_toggle_hole":
                             if not self.toggle_selected_internal_hole():
                                 continue
+                        elif f_name == "edge_elastic_toggle":
+                            active_er = self.selection.get_active_edge_range()
+                            if active_er is None:
+                                continue
+                            if self.doc.find_elastic_band_for_edge(active_er) is None:
+                                self.add_elastic_band_from_selection()
+                            else:
+                                self.remove_elastic_band_from_selection()
+                        elif f_name in (
+                            "elastic_name",
+                            "elastic_scale",
+                            "elastic_stiffness",
+                            "elastic_shrink_rate",
+                            "elastic_wait_closure",
+                        ):
+                            active_er = self.selection.get_active_edge_range()
+                            band = self.doc.find_elastic_band_for_edge(active_er) if active_er else None
+                            if band is None:
+                                continue
+                            self.editing_field = f_name
+                            if f_name == "elastic_name":
+                                self.editing_buffer = band.name
+                            elif f_name == "elastic_scale":
+                                self.editing_buffer = f"{int(round(band.scale * 100))}%"
+                            elif f_name == "elastic_stiffness":
+                                self.editing_buffer = f"{band.stiffness_multiplier:.3f}"
+                            elif f_name == "elastic_shrink_rate":
+                                self.editing_buffer = f"{int(round(band.shrink_rate * 100))}%"
+                            elif f_name == "elastic_wait_closure":
+                                self.editing_buffer = f"{int(round(band.wait_sewing_closure * 100))}%"
+                            self.is_dirty = True
                         elif f_name == "shape_match_mode":
                             modes = ["SIMILAR", "LENGTH_ADJUST_BULGE", "LENGTH_MOVE_END"]
                             cur_idx = modes.index(self.shape_match_mode) if self.shape_match_mode in modes else 0
@@ -986,6 +1220,47 @@ class EditorController:
                             else:
                                 self.editing_buffer = f"{self.shape_match_ease_value * 100.0:+.2f}"
                             self.is_dirty = True
+                        return True
+
+            elif self._is_single_node_card_mode() and layout.info_card.contains(px, py):
+                found = self._find_single_selected_node()
+                if found:
+                    _, path, idx, nd = found
+                    for f_name in NODE_CARD_FIELDS:
+                        f_rect = layout.card_fields.get(f_name)
+                        if not f_rect or not f_rect.contains(px, py):
+                            continue
+                        if f_name == "node_kind":
+                            order = (NodeKind.CORNER, NodeKind.SMOOTH, NodeKind.AUTO)
+                            next_kind = order[(order.index(nd.kind) + 1) % len(order)] if nd.kind in order else NodeKind.SMOOTH
+                            self.set_selected_node_kind(next_kind)
+                            return True
+                        if f_name == "node_kind_corner":
+                            self.set_selected_node_kind(NodeKind.CORNER)
+                            return True
+                        if f_name == "node_kind_smooth":
+                            self.set_selected_node_kind(NodeKind.SMOOTH)
+                            return True
+                        if f_name == "node_kind_auto":
+                            self.set_selected_node_kind(NodeKind.AUTO)
+                            return True
+                        if f_name == "node_reset_handles":
+                            self.reset_selected_node_handles()
+                            return True
+                        self.editing_field = f_name
+                        if nd.kind == NodeKind.AUTO and len(path.nodes) >= 2:
+                            n_nodes = len(path.nodes)
+                            prev_pos = path.nodes[(idx - 1) % n_nodes].position if path.closed else path.nodes[max(0, idx - 1)].position
+                            next_pos = path.nodes[(idx + 1) % n_nodes].position if path.closed else path.nodes[min(n_nodes - 1, idx + 1)].position
+                            eff_in, eff_out = compute_auto_handles(prev_pos, nd.position, next_pos)
+                            base_h = eff_in if f_name.startswith("node_in_handle") else eff_out
+                        elif f_name.startswith("node_in_handle"):
+                            base_h = nd.in_handle if nd.in_handle is not None else (0.0, 0.0)
+                        else:
+                            base_h = nd.out_handle if nd.out_handle is not None else (0.0, 0.0)
+                        cur_v = base_h[0] if f_name.endswith("_x") else base_h[1]
+                        self.editing_buffer = f"{m_to_cm(cur_v):.2f}"
+                        self.is_dirty = True
                         return True
 
             elif self._is_multi_node_align_mode() and layout.info_card.contains(px, py):
@@ -1582,6 +1857,60 @@ class EditorController:
         if not self.editing_field or not self.editing_buffer:
             return
 
+        if self.editing_field == "dart_width":
+            try:
+                val_m = parse_length_input(self.editing_buffer.strip(), default_unit="cm")
+                self.set_dart_width(val_m)
+                self.status_message = f"{trans('Dart Width')}: {m_to_cm(self.dart_width):.1f} cm"
+            except ValueError:
+                pass
+            return
+
+        if self.editing_field == "piece_name" and len(self.selection.piece_ids) == 1:
+            new_name = self.editing_buffer.strip()
+            pid = next(iter(self.selection.piece_ids))
+            piece = self.doc.pieces.get(pid)
+            if piece and new_name and new_name != piece.name:
+                before_doc = self.doc.clone()
+                existing_names = {pc.name for pc_id, pc in self.doc.pieces.items() if pc_id != pid}
+                final_name = self.doc._unique_piece_name(new_name) if new_name in existing_names else new_name
+                piece.name = final_name
+                self._record_doc_change(description="Rename Piece", before_doc=before_doc)
+                self.is_dirty = True
+            return
+
+        if self.editing_field in (
+            "node_in_handle_x",
+            "node_in_handle_y",
+            "node_out_handle_x",
+            "node_out_handle_y",
+        ):
+            found = self._find_single_selected_node()
+            if found:
+                _, path, idx, nd = found
+                try:
+                    val_m = parse_length_input(self.editing_buffer.strip(), default_unit="cm")
+                    val_m = max(-2.0, min(2.0, float(val_m)))
+                    before_doc = self.doc.clone()
+                    if nd.kind == NodeKind.AUTO:
+                        self.doc._materialize_auto_node(path, idx)
+                    elif nd.kind == NodeKind.SMOOTH:
+                        nd.kind = NodeKind.CORNER
+                    if self.editing_field.startswith("node_in_handle"):
+                        base_h = nd.in_handle if nd.in_handle is not None else (0.0, 0.0)
+                        nd.in_handle = (val_m, base_h[1]) if self.editing_field.endswith("_x") else (base_h[0], val_m)
+                    else:
+                        base_h = nd.out_handle if nd.out_handle is not None else (0.0, 0.0)
+                        nd.out_handle = (val_m, base_h[1]) if self.editing_field.endswith("_x") else (base_h[0], val_m)
+                    self._record_doc_change(
+                        description=f"Edit {self.editing_field}",
+                        before_doc=before_doc,
+                    )
+                    self.is_dirty = True
+                except ValueError:
+                    pass
+            return
+
         if self.editing_field in ("shape_match_ease", "seam_match_ease"):
             buf = self.editing_buffer.strip()
             if buf.endswith("%"):
@@ -1593,12 +1922,73 @@ class EditorController:
                 except ValueError:
                     pass
             else:
-                from .units import parse_length_input
                 try:
                     val_m = parse_length_input(buf, default_unit="cm")
                     self.shape_match_ease_value = val_m
                     self.shape_match_ease_is_ratio = False
                     self.is_dirty = True
+                except ValueError:
+                    pass
+            return
+
+        if self.editing_field == "seam_shrink" and self.selection.seam_ids:
+            buf = self.editing_buffer.strip()
+            try:
+                is_pct = "%" in buf
+                val_f = float(buf.replace("%", "").strip())
+                if not math.isfinite(val_f):
+                    raise ValueError("non-finite")
+                if is_pct or val_f > 5.0:
+                    val_f /= 100.0
+                self.set_selected_seams_shrink(val_f)
+            except ValueError:
+                pass
+            return
+
+        if self.editing_field in (
+            "elastic_name",
+            "elastic_scale",
+            "elastic_stiffness",
+            "elastic_shrink_rate",
+            "elastic_wait_closure",
+        ):
+            active_er = self.selection.get_active_edge_range()
+            band = self.doc.find_elastic_band_for_edge(active_er) if active_er else None
+            if band is not None:
+                buf = self.editing_buffer.strip()
+                try:
+                    if self.editing_field == "elastic_name":
+                        if buf:
+                            self.update_elastic_band(band.id, name=buf)
+                    elif self.editing_field == "elastic_scale":
+                        is_pct = "%" in buf
+                        val_f = float(buf.replace("%", "").strip())
+                        if not math.isfinite(val_f):
+                            raise ValueError("non-finite")
+                        if is_pct or val_f > 5.0:
+                            val_f /= 100.0
+                        self.update_elastic_band(band.id, scale=val_f)
+                    elif self.editing_field == "elastic_stiffness":
+                        val_f = float(buf.replace("x", "").replace("X", "").strip())
+                        if not math.isfinite(val_f):
+                            raise ValueError("non-finite")
+                        self.update_elastic_band(band.id, stiffness_multiplier=val_f)
+                    elif self.editing_field == "elastic_shrink_rate":
+                        is_pct = "%" in buf
+                        val_f = float(buf.replace("%", "").strip())
+                        if not math.isfinite(val_f):
+                            raise ValueError("non-finite")
+                        if is_pct or val_f > 1.0:
+                            val_f /= 100.0
+                        self.update_elastic_band(band.id, shrink_rate=val_f)
+                    elif self.editing_field == "elastic_wait_closure":
+                        is_pct = "%" in buf
+                        val_f = float(buf.replace("%", "").strip())
+                        if not math.isfinite(val_f):
+                            raise ValueError("non-finite")
+                        if is_pct or val_f > 1.0:
+                            val_f /= 100.0
+                        self.update_elastic_band(band.id, wait_sewing_closure=val_f)
                 except ValueError:
                     pass
             return
@@ -1621,7 +2011,6 @@ class EditorController:
                     except ValueError:
                         pass
                 elif self.editing_field == "ref_width":
-                    from .units import parse_length_input
                     try:
                         val_m = parse_length_input(buf, default_unit="cm")
                         if 0.01 <= val_m <= 20.0:
@@ -1630,7 +2019,6 @@ class EditorController:
                     except ValueError:
                         pass
                 elif self.editing_field in ("ref_offset_x", "ref_offset_y"):
-                    from .units import parse_length_input
                     try:
                         val_m = parse_length_input(buf, default_unit="cm")
                         ox, oy = ref_img.offset
@@ -1658,7 +2046,6 @@ class EditorController:
                 if target_seg:
                     before_doc = self.doc.clone()
                     if self.editing_field == "notch_from_start":
-                        from .units import parse_length_input
                         try:
                             s_m = parse_length_input(self.editing_buffer, default_unit="cm")
                             from .geometry import point_at_arc_length
@@ -1689,7 +2076,6 @@ class EditorController:
 
         if not self.selection.piece_ids:
             return
-        from .units import parse_length_input
         before_doc = self.doc.clone()
         modified = False
         for pid in self.selection.piece_ids:
@@ -1741,6 +2127,14 @@ class EditorController:
                     clean_buf = self.editing_buffer.replace("°", "").replace("deg", "").strip()
                     val_f = float(clean_buf)
                     pl.pattern_up_angle_deg = normalize_angle_deg(val_f)
+                    modified = True
+                except ValueError:
+                    pass
+            elif self.editing_field == "bone_tilt_deg":
+                try:
+                    clean_buf = self.editing_buffer.replace("°", "").replace("deg", "").strip()
+                    val_f = float(clean_buf)
+                    pl.bone_tilt_deg = normalize_angle_deg(val_f)
                     modified = True
                 except ValueError:
                     pass
@@ -1860,6 +2254,167 @@ class EditorController:
             self.is_dirty = True
             return True
         return False
+
+    def set_selected_seams_shrink(self, shrink: float) -> bool:
+        """選択中の縫合の shrink (収縮/ギャザー率 0.05〜5.0) を設定し Undo 記録する."""
+        if not self.selection.seam_ids:
+            return False
+        clamped = max(0.05, min(5.0, float(shrink)))
+        before_doc = self.doc.clone()
+        modified = False
+        for sid in self.selection.seam_ids:
+            seam = self.doc.seams.get(sid)
+            if seam and abs(float(seam.shrink) - clamped) > 1e-6:
+                seam.shrink = clamped
+                modified = True
+        if not modified:
+            return False
+        self._record_doc_change(description="Set Seam Shrink", before_doc=before_doc)
+        self.status_message = f"{trans('Shrink')}: {int(round(clamped * 100))}%"
+        self.is_dirty = True
+        return True
+
+    def add_elastic_band_from_selection(
+        self,
+        *,
+        name: Optional[str] = None,
+        scale: float = 0.85,
+        stiffness_multiplier: float = 0.05,
+        shrink_rate: float = 0.08,
+        wait_sewing_closure: float = 0.85,
+        enabled: bool = True,
+        color: tuple[float, float, float, float] = (0.2, 0.7, 1.0, 1.0),
+    ) -> Optional[ElasticBand]:
+        """現在選択中の辺範囲から型紙伸縮バンドを作成（または既存バンドへ辺追加）して Undo 記録する."""
+        if not self.selection.edge_ranges:
+            return None
+        before_doc = self.doc.clone()
+        active_er = self.selection.get_active_edge_range()
+        existing = self.doc.find_elastic_band_for_edge(active_er) if active_er is not None else None
+        if existing is None:
+            for er in self.selection.edge_ranges:
+                existing = self.doc.find_elastic_band_for_edge(er)
+                if existing is not None:
+                    break
+        if existing is not None:
+            added = False
+            for er in self.selection.edge_ranges:
+                if self.doc.find_elastic_band_for_edge(er) is None:
+                    existing.edge_ranges.append(EdgeRange(
+                        piece_id=er.piece_id,
+                        path_id=er.path_id,
+                        start_node_id=er.start_node_id,
+                        end_node_id=er.end_node_id,
+                        t0=float(er.t0),
+                        t1=float(er.t1),
+                    ))
+                    added = True
+            if added:
+                self._record_doc_change(description="Extend Elastic Band", before_doc=before_doc)
+                self.is_dirty = True
+            return existing
+
+        unique_ranges: list[EdgeRange] = []
+        for er in self.selection.edge_ranges:
+            if not any(self.doc._edge_ranges_overlap(item, er) for item in unique_ranges):
+                unique_ranges.append(er)
+
+        band = self.doc.add_elastic_band(
+            unique_ranges,
+            name=name,
+            scale=scale,
+            stiffness_multiplier=stiffness_multiplier,
+            shrink_rate=shrink_rate,
+            wait_sewing_closure=wait_sewing_closure,
+            enabled=enabled,
+            color=color,
+        )
+        self._record_doc_change(description="Add Elastic Band", before_doc=before_doc)
+        self.status_message = f"{trans('Elastic')}: {band.name}"
+        self.is_dirty = True
+        return band
+
+    def remove_elastic_band_from_selection(self) -> bool:
+        """選択中の辺に紐づく伸縮バンドを削除し Undo 記録する."""
+        if not self.selection.edge_ranges:
+            return False
+        band_ids: list[str] = []
+        for er in self.selection.edge_ranges:
+            band = self.doc.find_elastic_band_for_edge(er)
+            if band is not None and band.id not in band_ids:
+                band_ids.append(band.id)
+        if not band_ids:
+            return False
+        before_doc = self.doc.clone()
+        for bid in band_ids:
+            self.doc.delete_elastic_band(bid)
+        self._record_doc_change(description="Remove Elastic Band", before_doc=before_doc)
+        self.is_dirty = True
+        return True
+
+    def update_elastic_band(
+        self,
+        band_id: str,
+        *,
+        name: Optional[str] = None,
+        scale: Optional[float] = None,
+        stiffness_multiplier: Optional[float] = None,
+        shrink_rate: Optional[float] = None,
+        wait_sewing_closure: Optional[float] = None,
+        enabled: Optional[bool] = None,
+    ) -> bool:
+        """指定 ID の伸縮バンド設定を更新し Undo 記録する."""
+        band = self.doc.elastic_bands.get(band_id)
+        if band is None:
+            return False
+        before_doc = self.doc.clone()
+        modified = False
+        if name is not None and name.strip():
+            clean = name.strip()
+            if clean != band.name:
+                existing_names = {b.name for b_id, b in self.doc.elastic_bands.items() if b_id != band_id}
+                band.name = self.doc._unique_elastic_band_name(clean) if clean in existing_names else clean
+                modified = True
+        if scale is not None:
+            val_s = float(scale)
+            if not math.isfinite(val_s):
+                raise ValueError("scale must be finite")
+            new_s = max(0.05, min(5.0, val_s))
+            if abs(new_s - band.scale) > 1e-7:
+                band.scale = new_s
+                modified = True
+        if stiffness_multiplier is not None:
+            val_k = float(stiffness_multiplier)
+            if not math.isfinite(val_k):
+                raise ValueError("stiffness_multiplier must be finite")
+            new_k = max(0.005, min(20.0, val_k))
+            if abs(new_k - band.stiffness_multiplier) > 1e-7:
+                band.stiffness_multiplier = new_k
+                modified = True
+        if shrink_rate is not None:
+            val_r = float(shrink_rate)
+            if not math.isfinite(val_r):
+                raise ValueError("shrink_rate must be finite")
+            new_r = max(0.005, min(1.0, val_r))
+            if abs(new_r - band.shrink_rate) > 1e-7:
+                band.shrink_rate = new_r
+                modified = True
+        if wait_sewing_closure is not None:
+            val_w = float(wait_sewing_closure)
+            if not math.isfinite(val_w):
+                raise ValueError("wait_sewing_closure must be finite")
+            new_w = max(0.0, min(1.0, val_w))
+            if abs(new_w - band.wait_sewing_closure) > 1e-7:
+                band.wait_sewing_closure = new_w
+                modified = True
+        if enabled is not None and bool(enabled) != band.enabled:
+            band.enabled = bool(enabled)
+            modified = True
+        if not modified:
+            return False
+        self._record_doc_change(description="Update Elastic Band", before_doc=before_doc)
+        self.is_dirty = True
+        return True
 
     def rotate_selected_pieces_pattern_up(self, *, delta_deg: float = 90.0) -> bool:
         """選択中ピースのボーン配置上方向角度 (pattern_up_angle_deg) を加算回転する."""
@@ -2027,6 +2582,14 @@ class EditorController:
                 for sid in dead_seams:
                     del self.doc.seams[sid]
 
+                for bid, eb in list(self.doc.elastic_bands.items()):
+                    eb.edge_ranges = [
+                        er for er in eb.edge_ranges
+                        if er.start_node_id not in deleted_node_ids and er.end_node_id not in deleted_node_ids
+                    ]
+                    if not eb.edge_ranges:
+                        del self.doc.elastic_bands[bid]
+
             self.selection.node_ids.clear()
             if modified:
                 self.history.record_change(
@@ -2065,8 +2628,11 @@ class EditorController:
                 return False
 
             if internal_segs:
-                removed_seg_keys: set[tuple[str, str, str]] = set()
+                removed_seg_keys: set[tuple[str, str, frozenset[str]]] = set()
+                removed_notch_seg_keys: set[tuple[str, str, str]] = set()
                 removed_path_keys: set[tuple[str, str]] = set()
+                remapped_edge_path: dict[tuple[str, str, frozenset[str]], str] = {}
+                remapped_start_path: dict[tuple[str, str, str], str] = {}
                 for (pid, path_id), seg_indices in internal_segs.items():
                     piece = self.doc.pieces.get(pid)
                     if not piece:
@@ -2078,7 +2644,10 @@ class EditorController:
                     total_segs = n_nodes if path.closed else max(0, n_nodes - 1)
                     for s_idx in seg_indices:
                         if 0 <= s_idx < n_nodes:
-                            removed_seg_keys.add((pid, path_id, path.nodes[s_idx].id))
+                            n0 = path.nodes[s_idx]
+                            n1 = path.nodes[(s_idx + 1) % n_nodes]
+                            removed_seg_keys.add((pid, path_id, frozenset({n0.id, n1.id})))
+                            removed_notch_seg_keys.add((pid, path_id, n0.id))
 
                     if len(seg_indices) >= total_segs or n_nodes <= 2:
                         del piece.paths[path_id]
@@ -2117,28 +2686,61 @@ class EditorController:
                                 ],
                                 closed=False,
                             )
+                            for k in range(len(run_nodes) - 1):
+                                a_nd = run_nodes[k]
+                                b_nd = run_nodes[k + 1]
+                                remapped_edge_path[(pid, path_id, frozenset({a_nd.id, b_nd.id}))] = target_id
+                                remapped_start_path[(pid, path_id, a_nd.id)] = target_id
                         modified = True
 
                 dead_notches = [
                     nid
                     for nid, n in self.doc.notches.items()
                     if (n.piece_id, n.path_id) in removed_path_keys
-                    or (n.piece_id, n.path_id, n.segment_start_id) in removed_seg_keys
+                    or (n.piece_id, n.path_id, n.segment_start_id) in removed_notch_seg_keys
                 ]
                 for nid in dead_notches:
                     del self.doc.notches[nid]
+                for n in self.doc.notches.values():
+                    new_p = remapped_start_path.get((n.piece_id, n.path_id, n.segment_start_id))
+                    if new_p:
+                        n.path_id = new_p
 
                 dead_seams = [
                     sid
                     for sid, s in self.doc.seams.items()
                     if any(
                         (s_er.piece_id, s_er.path_id) in removed_path_keys
-                        or (s_er.piece_id, s_er.path_id, s_er.start_node_id) in removed_seg_keys
+                        or (s_er.piece_id, s_er.path_id, frozenset({s_er.start_node_id, s_er.end_node_id})) in removed_seg_keys
                         for s_er in s.iter_unique_edge_ranges()
                     )
                 ]
                 for sid in dead_seams:
                     del self.doc.seams[sid]
+                for s in self.doc.seams.values():
+                    for s_er in s.iter_unique_edge_ranges():
+                        new_p = remapped_edge_path.get(
+                            (s_er.piece_id, s_er.path_id, frozenset({s_er.start_node_id, s_er.end_node_id}))
+                        )
+                        if new_p:
+                            s_er.path_id = new_p
+
+                for bid, eb in list(self.doc.elastic_bands.items()):
+                    surviving: list[EdgeRange] = []
+                    for er in eb.edge_ranges:
+                        if (er.piece_id, er.path_id) in removed_path_keys:
+                            continue
+                        if (er.piece_id, er.path_id, frozenset({er.start_node_id, er.end_node_id})) in removed_seg_keys:
+                            continue
+                        new_p = remapped_edge_path.get(
+                            (er.piece_id, er.path_id, frozenset({er.start_node_id, er.end_node_id}))
+                        )
+                        if new_p:
+                            er.path_id = new_p
+                        surviving.append(er)
+                    eb.edge_ranges = surviving
+                    if not eb.edge_ranges:
+                        del self.doc.elastic_bands[bid]
 
                 self.selection.edge_ranges.clear()
                 if modified:
@@ -2168,6 +2770,7 @@ class EditorController:
                         del self.doc.notches[nid]
                     for aid in [aid for aid, a in self.doc.anchors.items() if a.piece_id == pid]:
                         del self.doc.anchors[aid]
+                    self.doc.remove_piece_references_from_elastic_bands(pid)
                     modified = True
             self.selection.piece_ids.clear()
             if modified:
@@ -2463,6 +3066,7 @@ class EditorController:
                     bone_angle_deg=normalize_angle_deg(float(pld.get("bone_angle_deg", 0.0))),
                     surface_offset=float(pld.get("surface_offset", 0.08)),
                     pattern_up_angle_deg=normalize_angle_deg(float(pld.get("pattern_up_angle_deg", 0.0))),
+                    bone_tilt_deg=normalize_angle_deg(float(pld.get("bone_tilt_deg", 0.0))),
                 )
             new_pids.append(new_pid)
 
@@ -2503,26 +3107,18 @@ class EditorController:
             logger.debug("[Pattern] copy_selected_edge_shape: no edges selected")
             return False
 
-        first_er = self.selection.edge_ranges[0]
-        piece = self.doc.pieces.get(first_er.piece_id)
-        if not piece:
-            logger.debug(f"[Pattern] copy_selected_edge_shape: piece '{first_er.piece_id}' not found")
-            return False
-        path = piece.paths.get(first_er.path_id)
-        if not path:
-            logger.debug(f"[Pattern] copy_selected_edge_shape: path '{first_er.path_id}' not found")
+        from .document import group_edge_ranges_by_path, extract_multi_piece_chain_data
+        groups = group_edge_ranges_by_path(self.doc, self.selection.edge_ranges)
+        if not groups:
+            logger.debug("[Pattern] copy_selected_edge_shape: selected edges do not form valid continuous chains")
             return False
 
-        from .document import order_edge_chain, extract_edge_chain_data
-        ordered_chain = order_edge_chain(path, self.selection.edge_ranges)
-        if not ordered_chain:
-            logger.debug("[Pattern] copy_selected_edge_shape: selected edges do not form a continuous chain")
-            return False
-
-        chain_data = extract_edge_chain_data(piece, path, chain_ranges=ordered_chain)
+        chain_data = extract_multi_piece_chain_data(self.doc, groups)
         if not chain_data:
             logger.debug("[Pattern] copy_selected_edge_shape: failed to extract chain data")
             return False
+
+        ordered_chain = [er for _, _, grp in groups for er in grp]
 
         from .units import format_cm
         chain_data["edge_range"] = ordered_chain[0]

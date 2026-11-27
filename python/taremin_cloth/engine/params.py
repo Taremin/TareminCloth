@@ -9,7 +9,9 @@ import numpy as np
 from .cache import (
     _prev_elastic_scales,
     _prev_elastic_multipliers,
+    _elastic_wait_released,
     _prev_string_scales,
+    _mesh_edge_to_sim_edge_maps,
     _attachment_pin_indices_cache,
     _prev_attachment_pin_targets,
     _prev_attachment_pin_indices,
@@ -376,7 +378,7 @@ def sync_wrinkle_field(sim, obj):
 
 
 def sync_elastic_groups(sim, obj):
-    """伸縮グループ（ゴム紐）の自然長スケールと剛性倍率をGPUシミュレータに同期する（平滑化追従対応）"""
+    """伸縮グループ（ゴム紐）の自然長スケールと剛性倍率をGPUシミュレータに同期する（可変速度・縫合待機・平滑追従対応）"""
     settings = getattr(obj, "taremin_cloth", None)
     if not settings or not hasattr(sim, "set_edge_rest_length_scales"):
         return
@@ -384,20 +386,55 @@ def sync_elastic_groups(sim, obj):
     obj_name = obj.name
     groups = getattr(settings, "elastic_groups", None)
     has_mult_api = hasattr(sim, "set_edge_stiffness_multipliers")
+    mesh_edge_map = _mesh_edge_to_sim_edge_maps.get(obj_name)
 
-    # 各グループの有効なエッジ・スケール・剛性倍率を収集
+    closure_ratio = 1.0
+    if hasattr(sim, "get_sewing_closure_ratio"):
+        try:
+            closure_ratio = float(sim.get_sewing_closure_ratio())
+        except Exception:
+            closure_ratio = 1.0
+
+    # 各グループの有効なエッジ・スケール・剛性倍率・追従速度を収集
     edge_scale_map = {}
     edge_mult_map = {}
+    edge_rate_map = {}
     if groups:
-        for g in groups:
+        released = _elastic_wait_released.setdefault(obj_name, set())
+        for g_idx, g in enumerate(groups):
             if not getattr(g, "enabled", True):
                 continue
             edges = g.get_edge_indices()
-            scale = float(getattr(g, "scale", 1.0))
-            mult = max(0.001, float(getattr(g, "stiffness_multiplier", 1.0)))
-            for e_idx in edges:
-                edge_scale_map[e_idx] = scale
-                edge_mult_map[e_idx] = mult
+            wait_thr = max(0.0, min(1.0, float(getattr(g, "wait_sewing_closure", 0.0))))
+            rate = max(0.005, min(1.0, float(getattr(g, "shrink_rate", 0.2))))
+            group_key = getattr(g, "pattern_source_id", "") or f"idx:{g_idx}:{getattr(g, 'name', '')}"
+            if wait_thr > 0.0:
+                if group_key not in released:
+                    if closure_ratio >= wait_thr:
+                        released.add(group_key)
+                        eff_scale = float(getattr(g, "scale", 1.0))
+                        eff_mult = max(0.001, float(getattr(g, "stiffness_multiplier", 1.0)))
+                    else:
+                        eff_scale = 1.0
+                        eff_mult = 1.0
+                else:
+                    eff_scale = float(getattr(g, "scale", 1.0))
+                    eff_mult = max(0.001, float(getattr(g, "stiffness_multiplier", 1.0)))
+            else:
+                eff_scale = float(getattr(g, "scale", 1.0))
+                eff_mult = max(0.001, float(getattr(g, "stiffness_multiplier", 1.0)))
+
+            for raw_e_idx in edges:
+                e_idx = int(raw_e_idx)
+                if mesh_edge_map is not None:
+                    sim_e_idx = mesh_edge_map.get(e_idx)
+                    if sim_e_idx is None:
+                        continue
+                else:
+                    sim_e_idx = e_idx
+                edge_scale_map[sim_e_idx] = eff_scale
+                edge_mult_map[sim_e_idx] = eff_mult
+                edge_rate_map[sim_e_idx] = rate
 
     prev_map = _prev_elastic_scales.get(obj_name, {})
     prev_mult_map = _prev_elastic_multipliers.get(obj_name, {})
@@ -428,16 +465,16 @@ def sync_elastic_groups(sim, obj):
     indices = list(edge_scale_map.keys())
     target_scales = [edge_scale_map[idx] for idx in indices]
     target_mults = [edge_mult_map[idx] for idx in indices]
+    target_rates = [edge_rate_map[idx] for idx in indices]
 
     # スムージング追従（急激な変化による布の爆発防止）
     current_scales = []
     has_scale_change = False
     has_mult_change = False
 
-    for idx, target_s, target_m in zip(indices, target_scales, target_mults):
+    for idx, target_s, target_m, rate in zip(indices, target_scales, target_mults, target_rates):
         prev_s = prev_map.get(idx, 1.0)
-        # 1フレームあたり 20% ずつ目標値へ近づける
-        curr_s = prev_s + (target_s - prev_s) * 0.20
+        curr_s = prev_s + (target_s - prev_s) * rate
         if abs(curr_s - target_s) < 1e-4:
             curr_s = target_s
         if abs(curr_s - prev_s) > 1e-5 or idx not in prev_map:

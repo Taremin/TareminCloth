@@ -3,7 +3,8 @@
 
 import unittest
 
-from taremin_cloth.pattern.document import Document
+from taremin_cloth.i18n import trans
+from taremin_cloth.pattern.document import Document, EdgeRange, Placement, Seam
 from taremin_cloth.pattern.editor import EditorController
 from taremin_cloth.pattern.layout import compute_hud_layout
 from taremin_cloth.pattern.renderer import (
@@ -245,6 +246,72 @@ class TestPatternRenderer(unittest.TestCase):
         self.assertNotIn("24.0 cm", dim_texts)
         self.assertEqual(pv_texts.count("16.0 cm"), 1)
         self.assertEqual(pv_texts.count("24.0 cm"), 1)
+
+    def test_twisted_seam_warning_and_card_message(self) -> None:
+        """3D配置と逆向きの縫合には警告色ハイライトとカード警告が出力され、F反転で解消すること."""
+        p_a = self.doc.add_rectangle_piece((0.0, 0.0), (0.1, 0.1), name="A")
+        p_b = self.doc.add_rectangle_piece((0.15, 0.0), (0.25, 0.1), name="B")
+        out_a = p_a.get_outer_path()
+        out_b = p_b.get_outer_path()
+        # 平行同一向き配置では reverse=False が自然
+        self.doc.placements[p_a.id] = Placement(piece_id=p_a.id, offset_3d=(0.0, -0.02, 0.0), euler_3d=(0.0, 0.0, 0.0))
+        self.doc.placements[p_b.id] = Placement(piece_id=p_b.id, offset_3d=(0.0, 0.02, 0.0), euler_3d=(0.0, 0.0, 0.0))
+
+        er_a = EdgeRange(piece_id=p_a.id, path_id=out_a.id, start_node_id=out_a.nodes[0].id, end_node_id=out_a.nodes[1].id)
+        er_b = EdgeRange(piece_id=p_b.id, path_id=out_b.id, start_node_id=out_b.nodes[0].id, end_node_id=out_b.nodes[1].id)
+        seam = Seam(id="twist_s", a=er_a, b=er_b, reverse=True)
+        self.doc.seams[seam.id] = seam
+
+        # 未選択時: ねじれ警告色 (seam_mismatch) が描画される
+        cmds_unsel = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        mismatch_lines = [
+            c for c in cmds_unsel
+            if c.kind == DrawCommandKind.LINE and c.color == DEFAULT_THEME.seam_mismatch
+        ]
+        self.assertGreater(len(mismatch_lines), 0)
+
+        # 選択時: 情報カードにねじれ警告行が表示される
+        self.ctrl.selection.select_seam(seam.id)
+        cmds = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        texts = [c.text for c in cmds if c.kind == DrawCommandKind.TEXT]
+        self.assertIn(trans("Possible Twist! Press F to flip"), texts)
+
+        # F反転でねじれ解消
+        self.assertTrue(self.ctrl.flip_selected_seams())
+        self.assertFalse(seam.reverse)
+        cmds_ok = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        texts_ok = [c.text for c in cmds_ok if c.kind == DrawCommandKind.TEXT]
+        self.assertIn(trans("Press F to flip"), texts_ok)
+        self.assertNotIn(trans("Possible Twist! Press F to flip"), texts_ok)
+
+    def test_phase2_hud_node_buttons_dart_width_and_bone_tilt(self) -> None:
+        """DART幅表示・単一ノード種別ボタン＆ハンドル欄・Bone Tilt行の描画コマンド出力を検証."""
+        # 1. DARTツール未選択時の Dart Width カード
+        self.ctrl.selection.clear()
+        self.ctrl.set_active_tool("DART")
+        cmds_dart = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        texts_dart = [c.text for c in cmds_dart if c.kind == DrawCommandKind.TEXT]
+        self.assertTrue(any(trans("Dart Width") in t for t in texts_dart))
+
+        # 2. 単一ピース選択時の Bone Tilt 行
+        self.ctrl.set_active_tool("SELECT")
+        p = self.doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Panel")
+        self.ctrl.selection.select_piece(p.id)
+        cmds_piece = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        texts_piece = [c.text for c in cmds_piece if c.kind == DrawCommandKind.TEXT]
+        self.assertTrue(any(trans("Bone Tilt") in t for t in texts_piece))
+
+        # 3. 単一ノード選択時の種別ボタン・ハンドル編集行
+        outer = p.get_outer_path()
+        self.ctrl.selection.select_node(p.id, outer.nodes[0].id)
+        cmds_node = build_render_commands(self.doc, self.ctrl, screen_size=self.screen_size)
+        texts_node = [c.text for c in cmds_node if c.kind == DrawCommandKind.TEXT]
+        self.assertTrue(any(trans("In Handle X") in t for t in texts_node))
+        self.assertTrue(any(trans("Out Handle Y") in t for t in texts_node))
+        self.assertIn(f"[{trans('Reset Handles')}]", texts_node)
+        self.assertIn(trans("Corner"), texts_node)
+        self.assertIn(trans("Smooth"), texts_node)
+        self.assertIn(trans("Auto"), texts_node)
 
 
 if __name__ == "__main__":

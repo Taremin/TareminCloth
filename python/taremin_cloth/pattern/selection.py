@@ -82,9 +82,8 @@ def hit_test(
     1. ハンドル (HANDLE): 選択中ノードのベジェハンドル
     2. ノード (NODE): パス上の制御点ノード
     3. ノッチ (NOTCH): 合印
-    4. 辺 (EDGE / SEGMENT): 外周輪郭の辺
-    5. 内部線 (INTERNAL_PATH): ピース内の内部線
-    6. ピース内部 (PIECE_BODY): ピース多角形の内側
+    4. 辺・内部線・縫合 (EDGE / INTERNAL_PATH / SEAM): 外周辺と内部線は近い方を優先し（同距離なら外周辺）、縫合ガイド線は辺・内部線より 1e-4 以上近い場合に優先
+    5. ピース内部 (PIECE_BODY): ピース多角形の内側
     """
     sel_nodes = selected_node_ids or set()
     best_handle: Optional[HitResult] = None
@@ -294,12 +293,21 @@ def hit_test(
         return best_node
     if best_notch is not None:
         return best_notch
+
+    # 外周辺・内部線はより近い方を優先し、ほぼ同距離のみ外周辺を優先する
+    best_line = best_edge
+    if best_internal is not None and (
+        best_edge is None or best_internal.distance + 1e-4 < best_edge.distance
+    ):
+        best_line = best_internal
+
+    # 縫合ガイド線は外周辺・内部線より明確に近い場合（ピース間の空間や中点線上等）に優先する。
+    # 同一ピースの左右辺縫合などで縫合端線が袖口・裾の外周辺と重なる場合は、辺の選択を優先する。
     if best_seam is not None:
-        return best_seam
-    if best_edge is not None:
-        return best_edge
-    if best_internal is not None:
-        return best_internal
+        if best_line is None or best_seam.distance + 1e-4 < best_line.distance:
+            return best_seam
+    if best_line is not None:
+        return best_line
     if best_body is not None:
         return best_body
 

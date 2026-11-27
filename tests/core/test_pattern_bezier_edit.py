@@ -127,6 +127,87 @@ class TestPatternBezierEdit(unittest.TestCase):
         restored_node = ctrl.doc.pieces[piece.id].paths[piece.outer_path_id].nodes[0]
         self.assertAlmostEqual(restored_node.out_handle[1], 0.0, places=4)
 
+    def test_node_card_kind_buttons_and_handle_numeric_edit(self):
+        """単一ノードカード上の種別ボタン切替・cm数値入力（AUTO自動実体化含む）・リセットとUndoを検証."""
+        from taremin_cloth.pattern.layout import compute_hud_layout
+
+        ctrl = self.ctrl
+        piece = ctrl.doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Box")
+        path = piece.paths[piece.outer_path_id]
+        nd = path.nodes[0]
+        ctrl.selection.select_node(piece.id, nd.id)
+        layout = compute_hud_layout(*ctrl.screen_size)
+
+        def click_field(name: str) -> None:
+            r = layout.card_fields[name]
+            self.assertTrue(ctrl.handle_event(EditorEvent(screen_pos=(r.x + r.w * 0.5, r.y + r.h * 0.5), is_press=True)))
+
+        def enter_field(name: str, text: str) -> None:
+            click_field(name)
+            self.assertEqual(ctrl.editing_field, name)
+            for _ in range(16):
+                ctrl.handle_event(EditorEvent(is_press=True, key="BACK_SPACE"))
+            for ch in text:
+                ctrl.handle_event(EditorEvent(is_press=True, key=ch, unicode=ch))
+            ctrl.handle_event(EditorEvent(is_press=True, key="ENTER"))
+
+        # Smooth ボタンで SMOOTH 化＆自動接線生成
+        click_field("node_kind_smooth")
+        self.assertEqual(nd.kind, NodeKind.SMOOTH)
+        self.assertIsNotNone(nd.in_handle)
+        self.assertIsNotNone(nd.out_handle)
+
+        # ハンドル数値入力時は SMOOTH -> CORNER へ遷移して非対称自由編集を許し、直後のドラッグとも矛盾しない
+        enter_field("node_in_handle_x", "-3.5")
+        self.assertAlmostEqual(nd.in_handle[0], -0.035, places=5)
+        self.assertEqual(nd.kind, NodeKind.CORNER)
+        enter_field("node_out_handle_y", "2.5")
+        self.assertAlmostEqual(nd.out_handle[1], 0.025, places=5)
+        self.assertAlmostEqual(nd.in_handle[0], -0.035, places=5)
+        self.assertEqual(nd.kind, NodeKind.CORNER)
+
+        # 非共線ハンドルを持つ CORNER を Smooth ボタンで戻すと、共線（反対向き）に整列すること
+        click_field("node_kind_smooth")
+        self.assertEqual(nd.kind, NodeKind.SMOOTH)
+        len_in = math.hypot(*nd.in_handle)
+        len_out = math.hypot(*nd.out_handle)
+        dot = nd.in_handle[0] * nd.out_handle[0] + nd.in_handle[1] * nd.out_handle[1]
+        self.assertAlmostEqual(dot / (len_in * len_out), -1.0, places=4)
+
+        # Auto ボタンで AUTO 化・ハンドルクリア（ただしカード表示・編集初期値は実効ハンドル値を返す）
+        click_field("node_kind_auto")
+        self.assertEqual(nd.kind, NodeKind.AUTO)
+        self.assertIsNone(nd.in_handle)
+        self.assertIsNone(nd.out_handle)
+
+        from taremin_cloth.pattern.cards import format_selection_card_lines
+        auto_lines = format_selection_card_lines(ctrl.doc, ctrl.selection)
+        in_x_line = next(ln for ln in auto_lines if "In Handle X" in ln)
+        self.assertNotIn("None", in_x_line)
+
+        click_field("node_in_handle_x")
+        self.assertEqual(ctrl.editing_field, "node_in_handle_x")
+        self.assertNotEqual(ctrl.editing_buffer, "0.00")
+        ctrl.handle_event(EditorEvent(is_press=True, key="ESCAPE"))
+
+        # AUTO ノードへ直接ハンドル数値入力すると CORNER に実体化して対象成分を更新する
+        enter_field("node_in_handle_x", "-1.2")
+        self.assertEqual(nd.kind, NodeKind.CORNER)
+        self.assertIsNotNone(nd.in_handle)
+        self.assertIsNotNone(nd.out_handle)
+        self.assertAlmostEqual(nd.in_handle[0], -0.012, places=5)
+
+        # Reset Handles ボタン
+        click_field("node_reset_handles")
+        self.assertIsNone(nd.in_handle)
+        self.assertIsNone(nd.out_handle)
+
+        # Undo で Reset 前に戻ること
+        ctrl.handle_event(EditorEvent(ctrl=True, key="Z"))
+        restored = ctrl.doc.pieces[piece.id].paths[piece.outer_path_id].nodes[0]
+        self.assertIsNotNone(restored.in_handle)
+        self.assertAlmostEqual(restored.in_handle[0], -0.012, places=5)
+
 
 if __name__ == "__main__":
     unittest.main()

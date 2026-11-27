@@ -346,6 +346,123 @@ class TestPatternPlacement(unittest.TestCase):
         self.assertAlmostEqual(restored_legacy.placements[p.id].pattern_up_angle_deg, 0.0)
         self.assertEqual(restored_legacy.seams[seam.id].routing, SeamRouting.DIRECT)
 
+    def test_bone_tilt_deg_frame_serialization_and_build_sync(self) -> None:
+        """Placement.bone_tilt_deg の基底回転・ミラー複製・後方互換シリアライズ・ビルド/HUD同期を検証."""
+        import numpy as np
+        from taremin_cloth.pattern.build_types import build_garment_mesh_geometry
+        from taremin_cloth.pattern.editor import EditorController, EditorEvent
+        from taremin_cloth.pattern.layout import compute_hud_layout
+        from taremin_cloth.pattern.placement import (
+            compute_bone_aligned_frame,
+            compute_bone_placement_transform,
+            project_2d_points_to_bone_plane,
+            project_piece_world2d_to_3d,
+        )
+        from taremin_cloth.pattern.session import BoneInfo3D
+
+        head = (0.0, 0.0, 1.0)
+        tail = (0.0, 0.0, 1.4)
+        _, ex0, n0, ez0, _ = compute_bone_aligned_frame(head, tail, bone_tilt_deg=0.0)
+        _, ex_t, n_t, ez_t, _ = compute_bone_aligned_frame(head, tail, bone_tilt_deg=30.0)
+        np.testing.assert_allclose(ex_t, ex0, atol=1e-6)
+        self.assertAlmostEqual(float(np.dot(n_t, n0)), math.cos(math.radians(30.0)), places=5)
+        self.assertAlmostEqual(float(np.dot(n_t, ez0)), math.sin(math.radians(30.0)), places=5)
+        np.testing.assert_allclose(np.cross(ez_t, n_t), ex_t, atol=1e-6)
+
+        doc = Document.new()
+        p = doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Hood")
+        pl = Placement(
+            piece_id=p.id,
+            target_bone="Neck",
+            bone_t=0.5,
+            bone_angle_deg=15.0,
+            surface_offset=0.10,
+            pattern_up_angle_deg=10.0,
+            bone_tilt_deg=25.0,
+        )
+        doc.placements[p.id] = pl
+
+        # 左右ミラー複製でも bone_tilt_deg の符号・値は保存される
+        pl_mir = pl.copy_for_piece("p_r", mirror_horizontal=True)
+        self.assertAlmostEqual(pl_mir.bone_tilt_deg, 25.0)
+
+        # JSON往復＋旧JSON省略時は 0.0
+        raw = doc.to_dict()
+        self.assertAlmostEqual(raw["placements"][p.id]["bone_tilt_deg"], 25.0)
+        restored = Document.from_dict(raw)
+        self.assertAlmostEqual(restored.placements[p.id].bone_tilt_deg, 25.0)
+        raw_legacy = doc.to_dict()
+        raw_legacy["placements"][p.id].pop("bone_tilt_deg", None)
+        self.assertAlmostEqual(Document.from_dict(raw_legacy).placements[p.id].bone_tilt_deg, 0.0)
+
+        # project_2d_points_to_bone_plane / project_piece_world2d_to_3d / compute_bone_placement_transform の一致確認
+        bones = {"Neck": BoneInfo3D(name="Neck", head_3d=head, tail_3d=tail)}
+        pt_w2d = (0.15, 0.08)
+        projected_single = project_piece_world2d_to_3d(doc, p.id, world_pt_2d=pt_w2d, bones=bones)
+        off, eul = compute_bone_placement_transform(
+            head, tail,
+            bone_t=pl.bone_t,
+            bone_angle_deg=pl.bone_angle_deg,
+            surface_offset=pl.surface_offset,
+            pattern_up_angle_deg=pl.pattern_up_angle_deg,
+            bone_tilt_deg=pl.bone_tilt_deg,
+        )
+        from taremin_cloth.pattern.placement import compute_piece_outline_centroid_2d
+        from taremin_cloth.pattern.build_types import _euler_to_rotation_matrix
+        c2d = compute_piece_outline_centroid_2d(p)
+        R = _euler_to_rotation_matrix(eul)
+        via_xform = (R @ np.array([pt_w2d[0] - c2d[0], 0.0, pt_w2d[1] - c2d[1]], dtype=np.float32)) + np.array(off, dtype=np.float32)
+        np.testing.assert_allclose(np.array(projected_single, dtype=np.float32), via_xform, atol=1e-4)
+
+        geom = build_garment_mesh_geometry(doc, bones=bones)
+        self.assertGreater(len(geom.vertices_3d), 0)
+
+        # bone_tilt_deg=0.0 のときと 3D ビルド配置が明確に 25 度回転変化すること（面積加重面法線と重心で検証）
+        doc_zero = Document.from_dict(doc.to_dict())
+        doc_zero.placements[p.id].bone_tilt_deg = 0.0
+        geom_zero = build_garment_mesh_geometry(doc_zero, bones=bones)
+        v_tilt = np.asarray(geom.vertices_3d, dtype=np.float64)
+        v_zero = np.asarray(geom_zero.vertices_3d, dtype=np.float64)
+        f_tilt = np.asarray(geom.faces, dtype=np.int64)
+        f_zero = np.asarray(geom_zero.faces, dtype=np.int64)
+
+        def _mean_face_normal(v_arr: np.ndarray, f_arr: np.ndarray) -> np.ndarray:
+            crosses = np.cross(
+                v_arr[f_arr[:, 1]] - v_arr[f_arr[:, 0]],
+                v_arr[f_arr[:, 2]] - v_arr[f_arr[:, 0]],
+            )
+            n_sum = crosses.sum(axis=0)
+            return n_sum / np.linalg.norm(n_sum)
+
+        n_tilt_geom = _mean_face_normal(v_tilt, f_tilt)
+        n_zero_geom = _mean_face_normal(v_zero, f_zero)
+        self.assertAlmostEqual(
+            abs(float(np.dot(n_tilt_geom, n_zero_geom))),
+            math.cos(math.radians(25.0)),
+            places=3,
+        )
+        # 25度傾いた結果、端点の旧平面法線方向への最大離れ距離が大きく変化していること
+        max_plane_dev = float(np.max(np.abs((v_tilt - v_zero.mean(axis=0)) @ n_zero_geom)))
+        self.assertGreater(max_plane_dev, 0.03)
+
+        # HUD bone_tilt_deg 編集＆Undo
+        ctrl = EditorController(doc=doc)
+        ctrl.selection.select_piece(p.id)
+        layout = compute_hud_layout(*ctrl.screen_size)
+        t_rect = layout.card_fields["bone_tilt_deg"]
+        cx, cy = t_rect.x + t_rect.w * 0.5, t_rect.y + t_rect.h * 0.5
+        ctrl.handle_event(EditorEvent(screen_pos=(cx, cy), is_press=True, button="LEFT"))
+        ctrl.handle_event(EditorEvent(screen_pos=(cx, cy), is_release=True, button="LEFT"))
+        self.assertEqual(ctrl.editing_field, "bone_tilt_deg")
+        for _ in range(10):
+            ctrl.handle_event(EditorEvent(is_press=True, key="BACK_SPACE"))
+        for ch in "-20":
+            ctrl.handle_event(EditorEvent(is_press=True, key=ch, unicode=ch))
+        ctrl.handle_event(EditorEvent(is_press=True, key="ENTER"))
+        self.assertAlmostEqual(ctrl.doc.placements[p.id].bone_tilt_deg, -20.0, places=4)
+        ctrl.handle_event(EditorEvent(ctrl=True, key="Z"))
+        self.assertAlmostEqual(ctrl.doc.placements[p.id].bone_tilt_deg, 25.0, places=4)
+
 
 if __name__ == "__main__":
     unittest.main()

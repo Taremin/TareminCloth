@@ -208,7 +208,7 @@ blender_exe = resolve_blender("5.2")  # または resolve_blender("latest-lts")
 > [!IMPORTANT]
 > **「一時的な作業計画書やタスクリストを公式 `docs/` に残さない」**
 > - **公式仕様書 (`docs/`)**:
->   - 現在のコードベースの構造・データフロー・物理理論を規定する恒久的なドキュメント（`architecture.md`, `algorithms.md`, `hud.md`, `related_research.md`）。
+>   - 現在のコードベースの構造・データフロー・物理理論を規定する恒久的なドキュメント（`architecture.md`, `algorithms.md`, `hud.md`, `related_research.md`, `pattern_editor_agent_guide.md`）。
 >   - 常に最新の実装状態と100%同期して保守する。
 > - **ローカル作業領域 (`docs/internal/`)**:
 >   - セッション進行用の一時的な実装計画書（WIP Plans）、タスク消化リスト、一時的な実験レポート。
@@ -360,7 +360,7 @@ python tools/release.py 0.0.1
 
 ---
 
-## 12. HUD表示指針の遵守 (`docs/hud.md`)
+## 13. HUD表示指針の遵守 (`docs/hud.md`)
 
 3DビューポートのHUD/オーバーレイ表示内容と描画方法は [docs/hud.md](docs/hud.md) に集約されています。
 
@@ -368,4 +368,16 @@ python tools/release.py 0.0.1
 > **「HUD描画の直書き禁止と指針同期」**
 > - 背景クアッド・`blf` 定型処理・ブラシ分岐を `draw_callback_2d` や `ops/interactive.py` に直書きせず、必ず `utils/drawing.py` の共通ヘルパーおよび `brush.get_brush_hud_info()` 経由で表示すること。
 > - 表示分類の追加・Theme値の変更・新ブラシのHUD対応を行う際は、必ず [docs/hud.md](docs/hud.md) を最新の実装に合わせて更新・同期してください。
+
+---
+
+## 14. 型紙エディタ衣服制作・再現ワークフロー (`docs/pattern_editor_agent_guide.md`)
+
+パターンエディタの公式 API・ツール操作のみを用いた全体 8 工程（事前計測〜2D 作図〜縫合〜3D 配置〜ビルド〜物理〜監査〜Quad リメッシュ）、自己交差検出時の原因究明・修正ループ、素体断面実測値、初期交差ゼロ化の配置基準、および本番物理設定との同期手順は [docs/pattern_editor_agent_guide.md](docs/pattern_editor_agent_guide.md) にまとめています。
+
+> [!IMPORTANT]
+> **「パターンエディタで衣服を作成する際は自己交差 0 と本番物理設定の同期を確認する」**
+> - `BUILD` 時点および `AUDIT` 時点の自己交差 0 を必須ゲートとし、自己交差が残る場合は同ガイド第 6 章の手順（設定・トポロジ確認 → 初発フレーム特定 → 型紙/配置/分割ピッチへの差し戻し修正 → 全除外時のみ第 4 章のエンジン調査へ引継）に従って解消してください。
+> - 検証・工程再生には `python tools/pattern_workflow_showcase.py --garment all --apng` および [tools/blender_workflow_player.py](tools/blender_workflow_player.py) を使用してください。
+
 

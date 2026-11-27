@@ -48,10 +48,32 @@ class TareminClothElasticGroup(PropertyGroup):
     )
     stiffness_multiplier: FloatProperty(
         name="Stiffness Multiplier",
-        description="Stiffness multiplier for stronger elastic effect",
+        description="Stiffness multiplier for stronger or gentler elastic effect",
         default=1.0,
-        min=0.1,
+        min=0.005,
         max=20.0,
+        precision=3,
+    )
+    shrink_rate: FloatProperty(
+        name="Shrink Rate",
+        description="Per-frame interpolation rate toward the target rest length scale (lower values shrink more gently)",
+        default=0.2,
+        min=0.005,
+        max=1.0,
+        precision=3,
+    )
+    wait_sewing_closure: FloatProperty(
+        name="Wait Sewing Closure",
+        description="Minimum sewing closure ratio required before elastic contraction starts (0.0 starts immediately)",
+        default=0.0,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+    )
+    pattern_source_id: StringProperty(
+        name="Pattern Source ID",
+        description="Internal identifier linking this elastic group to a pattern editor band or seam",
+        default="",
     )
     edge_indices_str: StringProperty(
         name="Edge Indices",

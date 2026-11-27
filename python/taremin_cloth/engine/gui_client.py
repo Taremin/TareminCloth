@@ -214,7 +214,11 @@ def extract_self_collision_data(settings) -> Optional[Dict[str, Any]]:
     }
 
 
-def extract_elastic_bands_data(obj) -> Optional[Dict[str, Any]]:
+def extract_elastic_bands_data(
+    obj,
+    *,
+    mesh_edge_to_sim_edge: Optional[Dict[int, int]] = None,
+) -> Optional[Dict[str, Any]]:
     """伸縮グループ設定を抽出する"""
     settings = getattr(obj, "taremin_cloth", None)
     if not settings or not getattr(settings, "elastic_groups", None):
@@ -226,8 +230,15 @@ def extract_elastic_bands_data(obj) -> Optional[Dict[str, Any]]:
             continue
         edges = g.get_edge_indices()
         scale = float(g.scale)
-        for e_idx in edges:
-            edge_scale_map[int(e_idx)] = scale
+        for raw_e_idx in edges:
+            e_idx = int(raw_e_idx)
+            if mesh_edge_to_sim_edge is not None:
+                sim_e_idx = mesh_edge_to_sim_edge.get(e_idx)
+                if sim_e_idx is None:
+                    continue
+            else:
+                sim_e_idx = e_idx
+            edge_scale_map[sim_e_idx] = scale
 
     if not edge_scale_map:
         return None
@@ -266,6 +277,7 @@ class ClothGuiClient:
         self._last_step_ms = 0.0
         self._last_sent_params = None
         self._recv_buf = bytearray()
+        self._mesh_edge_to_sim_edge: Dict[str, Dict[int, int]] = {}
 
     @property
     def render_fps(self) -> float:
@@ -430,7 +442,12 @@ class ClothGuiClient:
         self_col = extract_self_collision_data(settings)
 
         # 伸縮グループ
-        elastic_bands = extract_elastic_bands_data(obj)
+        edge_map = dict(cloth_data.mesh_edge_to_sim_edge or {})
+        self._mesh_edge_to_sim_edge[obj.name] = edge_map
+        elastic_bands = extract_elastic_bands_data(
+            obj,
+            mesh_edge_to_sim_edge=edge_map,
+        )
 
         data = {
             "type": "InitScene",
@@ -555,7 +572,15 @@ class ClothGuiClient:
                 "scales": list(scales),
             })
 
-        eb = extract_elastic_bands_data(edge_indices_or_obj)
+        obj_name = getattr(edge_indices_or_obj, "name", "")
+        edge_map = self._mesh_edge_to_sim_edge.get(obj_name) if obj_name else None
+        if edge_map is None and obj_name:
+            from .cache import get_mesh_edge_to_sim_edge_map
+            edge_map = get_mesh_edge_to_sim_edge_map(obj_name)
+        eb = extract_elastic_bands_data(
+            edge_indices_or_obj,
+            mesh_edge_to_sim_edge=edge_map,
+        )
         if not eb:
             return True
         return self.send_command("UpdateElasticScales", eb)

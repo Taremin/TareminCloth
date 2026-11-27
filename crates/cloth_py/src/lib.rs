@@ -2876,6 +2876,26 @@ impl ClothSimulator {
             .update_sewing_priority_from_positions(&pos_vec)
     }
 
+    /// 縫合優先モードの有効状態に関わらず直近座標から縫合結合率を測定・キャッシュする。
+    #[pyo3(signature = (positions, merge_dist=None))]
+    fn measure_sewing_closure_ratio(
+        &mut self,
+        positions: PyReadonlyArray2<f32>,
+        merge_dist: Option<f32>,
+    ) -> PyResult<f32> {
+        let view = positions.as_array();
+        if view.ndim() != 2 || view.shape()[1] < 3 {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "positions must have shape (N, 3)",
+            ));
+        }
+        let mut pos_vec = Vec::with_capacity(view.shape()[0]);
+        for row in view.outer_iter() {
+            pos_vec.push([row[0], row[1], row[2]]);
+        }
+        Ok(self.simulator.measure_sewing_closure_ratio(&pos_vec, merge_dist))
+    }
+
     /// ボーンSDFコライダーの状態を取得 (デバッグ・検証用)
     fn get_bone_sdf_info<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyDict>> {
         use pyo3::types::PyDict;

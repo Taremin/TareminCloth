@@ -42,6 +42,7 @@ class ClothMeshData(NamedTuple):
     seam_cluster_map: Optional[dict[int, list[int]]] = None  # 頂点インデックス -> 同一縫合クラスタの他頂点リスト (存在しない場合は None)
     thicknesses: Optional[np.ndarray] = None  # shape [N], float32 (存在しない場合は None)
     curve_parts: Optional[list] = None  # list[CurvePartRuntimeData] (存在しない場合は None)
+    mesh_edge_to_sim_edge: Optional[dict[int, int]] = None  # mesh.edges index -> normal_edges index (存在しない場合は None)
 
 
 def extract_mesh_vertices_and_triangles(mesh) -> Tuple[np.ndarray, Optional[np.ndarray]]:
@@ -317,17 +318,20 @@ def extract_cloth_mesh_data(
 
     normal_edges = []
     sewing_edges = []
+    mesh_edge_to_sim_edge: dict[int, int] = {}
 
     sewing_enabled = enable_sewing if enable_sewing is not None else getattr(settings, "enable_sewing", False)
 
-    for e in all_edges_2d:
+    for mesh_e_idx, e in enumerate(all_edges_2d):
         pair = (min(e[0], e[1]), max(e[0], e[1]))
         if pair in face_edge_set:
+            mesh_edge_to_sim_edge[mesh_e_idx] = len(normal_edges)
             normal_edges.append(e)
         else:
             if sewing_enabled:
                 sewing_edges.append(e)
             else:
+                mesh_edge_to_sim_edge[mesh_e_idx] = len(normal_edges)
                 normal_edges.append(e)
 
     edges_2d = np.array(normal_edges, dtype=np.uint32) if normal_edges else np.empty((0, 2), dtype=np.uint32)
@@ -576,6 +580,7 @@ def extract_cloth_mesh_data(
         seam_cluster_map=seam_cluster_map,
         thicknesses=thicknesses,
         curve_parts=curve_parts_runtime if curve_parts_runtime else None,
+        mesh_edge_to_sim_edge=mesh_edge_to_sim_edge,
     )
 
 
