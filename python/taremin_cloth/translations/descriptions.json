@@ -129,7 +129,6 @@
   "Enable contact pair caching for accelerated self-collision (I-Cloth 2018)",
   "Enable detailed edge-to-edge contact detection for Mesh Colliders (prevents tunneling through sharp edges)",
   "Enable external process standalone GPU simulation GUI client (Experimental)",
-  "Enable quad remesh conversion operator for pattern garments (Experimental)",
   "Enable selected object only, pause others",
   "Enable self and inter-layer collision using GPU spatial hash",
   "Enable sewing constraints",

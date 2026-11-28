@@ -2,6 +2,7 @@
 """Milestone 4: 2D型紙オペレーター (pattern.py)."""
 
 import math
+from typing import Optional
 import bpy
 from bpy.types import Operator
 from mathutils import Euler, Quaternion
@@ -23,7 +24,13 @@ from ..pattern.editor import EditorController, EditorEvent
 from ..pattern.keymap import resolve_tool_hotkey
 from ..pattern.placement import sync_document_to_proxy_objects, sync_proxy_objects_to_document
 from ..properties import FloatProperty, StringProperty, EnumProperty, BoolProperty
-from ..utils.drawing import is_interactive_active
+from ..utils.drawing import (
+    clear_init_overlay_info,
+    clear_overlay_caches,
+    is_interactive_active,
+    set_init_overlay_info,
+    set_toast_overlay_info,
+)
 from ..utils.logger import logger
 from ..utils.view3d import (
     extract_armature_bones_for_canvas,
@@ -946,18 +953,126 @@ class TAREMIN_OT_build_garment(Operator):
             return {'CANCELLED'}
 
 
+def _reset_object_cloth_caches_after_remesh(obj, *, context=None) -> None:
+    """replace_original=True 後に旧メッシュのシミュレータ・レスト座標・バックアップ・オーバーレイを一括破棄し再確定する"""
+    from ..engine.cache import cache_rest_positions, clear_simulator_for_object
+    from ..utils import topology
+
+    clear_simulator_for_object(obj.name)
+    topology.clear_pre_subdivision_backup(obj)
+    for prop in (
+        "_taremin_cloth_rest_positions",
+        "_taremin_cloth_rest_signature",
+        "_taremin_cloth_is_deformed",
+        "_taremin_cloth_cross_subdiv_map",
+    ):
+        if prop in obj:
+            try:
+                del obj[prop]
+            except Exception:
+                pass
+    cache_rest_positions(obj, force=True)
+    clear_overlay_caches()
+    if context is not None:
+        tag_redraw_view3d(context)
+
+
+def _copy_property_group_recursive(src_pg, dst_pg) -> None:
+    """PropertyGroup（ネストした PointerProperty 含む、CollectionProperty 除外）を再帰コピーする"""
+    for prop in src_pg.bl_rna.properties:
+        pid = prop.identifier
+        if pid == "rna_type" or prop.type == 'COLLECTION':
+            continue
+        if prop.type == 'POINTER' and hasattr(prop, "fixed_type"):
+            try:
+                sub_src = getattr(src_pg, pid, None)
+                sub_dst = getattr(dst_pg, pid, None)
+                if (
+                    sub_src is not None
+                    and sub_dst is not None
+                    and isinstance(sub_src, bpy.types.PropertyGroup)
+                    and isinstance(sub_dst, bpy.types.PropertyGroup)
+                ):
+                    _copy_property_group_recursive(sub_src, sub_dst)
+                    continue
+            except Exception:
+                pass
+        if prop.is_readonly:
+            continue
+        try:
+            setattr(dst_pg, pid, getattr(src_pg, pid))
+        except Exception:
+            pass
+    # 2パス目: enable_self_collision / self_collision_purpose / cross_subdivide 等の
+    # update コールバックによる自動再計算を打ち消すため、非トリガー属性を元値へ復元する
+    _skip_restore_callbacks = frozenset({
+        "enable_self_collision",
+        "self_collision_purpose",
+        "self_collision_algorithm",
+        "cross_subdivide",
+    })
+    for prop in src_pg.bl_rna.properties:
+        pid = prop.identifier
+        if (
+            pid == "rna_type"
+            or prop.is_readonly
+            or pid in _skip_restore_callbacks
+            or prop.type not in ('FLOAT', 'INT', 'BOOLEAN', 'ENUM')
+        ):
+            continue
+        try:
+            setattr(dst_pg, pid, getattr(src_pg, pid))
+        except Exception:
+            pass
+
+
+def _copy_compatible_modifiers(src_obj, dst_obj) -> None:
+    """トポロジー頂点番号に依存しない視覚・仕上げ用モディファイアを複製する"""
+    compat_types = {'SOLIDIFY', 'SUBSURF', 'WEIGHTED_NORMAL'}
+    for mod in src_obj.modifiers:
+        if mod.type not in compat_types:
+            continue
+        try:
+            new_mod = dst_obj.modifiers.new(name=mod.name, type=mod.type)
+        except Exception:
+            continue
+        for prop in mod.bl_rna.properties:
+            pid = prop.identifier
+            if pid in ("rna_type", "name", "type") or prop.is_readonly:
+                continue
+            try:
+                setattr(new_mod, pid, getattr(mod, pid))
+            except Exception:
+                pass
+
+
 def _extract_quad_remesh_source_data(obj, mesh, *, uv_layer):
-    """Blender メッシュから Quad リメッシュ用の三角形・コーナー UV・縫合線・属性を抽出する"""
+    """Blender メッシュから Quad リメッシュ用の三角形・コーナー UV・縫合線・属性・伸縮設定を抽出する"""
     import numpy as np
     from ..utils.mesh_extract import (
         extract_mesh_vertices_and_triangles,
         get_cloth_layer_ids,
         get_pin_weights,
     )
+    from ..utils.weight_transfer import capture_user_vertex_groups
 
     positions_3d, tris = extract_mesh_vertices_and_triangles(mesh)
     if tris is None or len(tris) == 0:
         return None
+
+    n_verts = len(positions_3d)
+    mat_world = (
+        np.array(obj.matrix_world, dtype=np.float32)
+        if hasattr(obj, "matrix_world")
+        else np.eye(4, dtype=np.float32)
+    )
+    is_identity_world = bool(
+        mat_world.shape == (4, 4) and np.allclose(mat_world, np.eye(4, dtype=np.float32), atol=1e-6)
+    )
+    if is_identity_world:
+        world_positions_3d = positions_3d
+    else:
+        world_positions_3d = ((positions_3d @ mat_world[:3, :3].T) + mat_world[:3, 3]).astype(np.float32)
 
     mesh.calc_loop_triangles()
     lt_list = mesh.loop_triangles
@@ -965,6 +1080,7 @@ def _extract_quad_remesh_source_data(obj, mesh, *, uv_layer):
 
     tri_uvs = np.zeros((n_tris, 3, 2), dtype=np.float32)
     tri_mats = np.zeros(n_tris, dtype=np.int32)
+    tri_smooth = np.zeros(n_tris, dtype=bool)
     uv_data = uv_layer.data
     polys = mesh.polygons
 
@@ -985,7 +1101,9 @@ def _extract_quad_remesh_source_data(obj, mesh, *, uv_layer):
         tri_uvs[fi, 2, 1] = uv2[1]
 
         poly_idx = lt.polygon_index
-        tri_mats[fi] = polys[poly_idx].material_index
+        poly = polys[poly_idx]
+        tri_mats[fi] = poly.material_index
+        tri_smooth[fi] = bool(poly.use_smooth)
         if has_face_piece:
             tri_pieces[fi] = int(attr_piece.data[poly_idx].value)
 
@@ -1006,7 +1124,6 @@ def _extract_quad_remesh_source_data(obj, mesh, *, uv_layer):
         if key not in face_edge_keys:
             loose_edges.append((int(a), int(b)))
 
-    n_verts = len(positions_3d)
     settings = getattr(obj, "taremin_cloth", None)
     vertex_layers = get_cloth_layer_ids(obj, settings=settings, n_verts=n_verts, faces_2d=tris)
     if vertex_layers is None:
@@ -1028,17 +1145,131 @@ def _extract_quad_remesh_source_data(obj, mesh, *, uv_layer):
             if names:
                 piece_vg_by_vert[v.index] = names
 
+    pin_vg_name = str(getattr(settings, "pin_vertex_group", "") or "") if settings else ""
+    user_vg_captured = capture_user_vertex_groups(
+        obj,
+        mesh,
+        exclude_prefixes=("Piece_",),
+        exclude_names={"Pin", "Cloth_Pin", pin_vg_name},
+        uv_layer=uv_layer,
+    )
+
+    # 伸縮グループおよび元レスト座標の退避（QR-03）
+    is_deformed = bool(obj.get("_taremin_cloth_is_deformed", False))
+    rest_world_positions = None
+    if "_taremin_cloth_rest_positions" in obj:
+        try:
+            raw_rest = obj["_taremin_cloth_rest_positions"]
+            if len(raw_rest) == n_verts * 3 * 4:
+                rest_local = np.frombuffer(raw_rest, dtype=np.float32).reshape((n_verts, 3)).copy()
+                if is_identity_world:
+                    rest_world_positions = rest_local
+                else:
+                    rest_world_positions = ((rest_local @ mat_world[:3, :3].T) + mat_world[:3, 3]).astype(np.float32)
+        except Exception:
+            rest_world_positions = None
+
+    raw_elastic_groups = []
+    if settings and hasattr(settings, "elastic_groups") and len(settings.elastic_groups) > 0:
+        n_edges = len(mesh.edges)
+        for g in settings.elastic_groups:
+            valid_pairs = []
+            curr_len = 0.0
+            rest_len = 0.0 if rest_world_positions is not None else None
+            for e_idx in g.get_edge_indices():
+                if 0 <= int(e_idx) < n_edges:
+                    me = mesh.edges[int(e_idx)]
+                    u, v = int(me.vertices[0]), int(me.vertices[1])
+                    valid_pairs.append((u, v))
+                    curr_len += float(np.linalg.norm(world_positions_3d[v] - world_positions_3d[u]))
+                    if rest_len is not None:
+                        rest_len += float(np.linalg.norm(rest_world_positions[v] - rest_world_positions[u]))
+            col = tuple(float(c) for c in getattr(g, "color", (0.2, 0.7, 1.0, 1.0))[:4])
+            if len(col) < 4:
+                col = (0.2, 0.7, 1.0, 1.0)
+            raw_elastic_groups.append({
+                "name": str(getattr(g, "name", "Elastic Group")),
+                "scale": float(getattr(g, "scale", 1.0)),
+                "stiffness_multiplier": float(getattr(g, "stiffness_multiplier", 1.0)),
+                "shrink_rate": float(getattr(g, "shrink_rate", 0.2)),
+                "wait_sewing_closure": float(getattr(g, "wait_sewing_closure", 0.0)),
+                "pattern_source_id": str(getattr(g, "pattern_source_id", "") or ""),
+                "enabled": bool(getattr(g, "enabled", True)),
+                "color": col,
+                "orig_edge_pairs": valid_pairs,
+                "orig_curr_total_len": curr_len,
+                "orig_rest_total_len": rest_len,
+            })
+
+    has_string_parts = bool(
+        settings and getattr(settings, "string_parts", None) and len(settings.string_parts) > 0
+    )
+
     return {
         "positions_3d": positions_3d,
+        "world_positions_3d": world_positions_3d,
+        "matrix_world": mat_world,
+        "is_identity_world": is_identity_world,
         "tris": tris,
         "tri_uvs": tri_uvs,
         "tri_mats": tri_mats,
+        "tri_smooth": tri_smooth,
         "tri_pieces": tri_pieces if has_face_piece else None,
         "loose_edges": loose_edges,
         "vertex_layers": vertex_layers,
         "vertex_pins": vertex_pins,
         "piece_vg_by_vert": piece_vg_by_vert,
+        "pin_vg_name": pin_vg_name,
+        "user_vg_captured": user_vg_captured,
+        "is_deformed": is_deformed,
+        "raw_elastic_groups": raw_elastic_groups,
+        "has_string_parts": has_string_parts,
     }
+
+
+def _build_elastic_transfer_specs(scene, *, raw_elastic_groups: list[dict]) -> list:
+    """PreparedQuadScene のアイランド UV 対応を用いて ElasticGroupTransferSpec 列を構築する"""
+    from ..utils.quad_remesh_prep import ElasticGroupTransferSpec
+
+    if not raw_elastic_groups:
+        return []
+
+    island_uv_maps: list[dict[int, object]] = []
+    for isl in scene.islands:
+        uv_map = {}
+        for lv, orig_vi_raw in enumerate(isl.local_to_orig_vi):
+            orig_vi = int(orig_vi_raw)
+            if orig_vi not in uv_map:
+                uv_map[orig_vi] = isl.uvs_2d[lv]
+        island_uv_maps.append(uv_map)
+
+    specs: list[ElasticGroupTransferSpec] = []
+    for raw in raw_elastic_groups:
+        edge_uvs = []
+        for u, v in raw["orig_edge_pairs"]:
+            matched_uv = None
+            for isl, uv_map in zip(scene.islands, island_uv_maps):
+                if u in uv_map and v in uv_map:
+                    matched_uv = (isl.island_id, uv_map[u], uv_map[v])
+                    break
+            edge_uvs.append(matched_uv)
+        specs.append(
+            ElasticGroupTransferSpec(
+                name=raw["name"],
+                scale=raw["scale"],
+                stiffness_multiplier=raw["stiffness_multiplier"],
+                shrink_rate=raw["shrink_rate"],
+                wait_sewing_closure=raw["wait_sewing_closure"],
+                pattern_source_id=raw["pattern_source_id"],
+                enabled=raw["enabled"],
+                color=raw["color"],
+                orig_edge_pairs=raw["orig_edge_pairs"],
+                orig_edge_uvs=edge_uvs,
+                orig_curr_total_len=raw["orig_curr_total_len"],
+                orig_rest_total_len=raw["orig_rest_total_len"],
+            )
+        )
+    return specs
 
 
 def _apply_merged_quad_mesh_attributes(
@@ -1050,13 +1281,17 @@ def _apply_merged_quad_mesh_attributes(
     scene,
     uv_layer_name: str,
     piece_vg_by_vert: dict[int, list[str]],
+    island_smooth_map: Optional[dict[int, bool]] = None,
+    user_vg_captured=None,
+    pin_vg_name: str = "",
 ) -> None:
-    """統合済み Quad メッシュにループ UV・マテリアル・属性・頂点グループ・設定を反映する"""
+    """統合済み Quad メッシュにループ UV・マテリアル・スムーズ・属性・頂点グループを反映する"""
     import numpy as np
+    from ..utils.weight_transfer import apply_transferred_user_vertex_groups
 
     dst_mesh = dst_obj.data
 
-    # 1. マテリアルスロットとポリゴン別 material_index
+    # 1. マテリアルスロットとポリゴン別 material_index / use_smooth
     if src_mesh is not None:
         dst_mesh.materials.clear()
         for mat in src_mesh.materials:
@@ -1071,6 +1306,11 @@ def _apply_merged_quad_mesh_attributes(
         if len(dst_mesh.materials) > 0:
             face_mats = np.clip(face_mats, 0, len(dst_mesh.materials) - 1)
             dst_mesh.polygons.foreach_set("material_index", face_mats)
+
+        if island_smooth_map:
+            face_islands = np.concatenate([merged.quad_island_ids, merged.tri_island_ids])
+            face_smooth = np.array([bool(island_smooth_map.get(int(iid), False)) for iid in face_islands], dtype=bool)
+            dst_mesh.polygons.foreach_set("use_smooth", face_smooth)
 
         # 2. ループ単位 UV 書き込み（UVシーム結合時もコーナーUVを完全維持）
         new_uv_layer = dst_mesh.uv_layers.new(name=uv_layer_name)
@@ -1098,9 +1338,12 @@ def _apply_merged_quad_mesh_attributes(
         )
         attr_layer.data.foreach_set("value", face_layers)
 
-    # 4. 既存の Piece_* / Pin 頂点グループを再構築
+    # 4. 既存の Piece_* / Pin 頂点グループを再構築（カスタム Pin 名も含めてクリア）
+    pin_clear_names = {"Cloth_Pin", "Pin"}
+    if pin_vg_name:
+        pin_clear_names.add(pin_vg_name)
     for vg in list(dst_obj.vertex_groups):
-        if vg.name.startswith("Piece_") or vg.name in ("Cloth_Pin", "Pin"):
+        if vg.name.startswith("Piece_") or vg.name in pin_clear_names:
             dst_obj.vertex_groups.remove(vg)
 
     # アイランドごとの代表 Piece_* 名を決定
@@ -1130,32 +1373,134 @@ def _apply_merged_quad_mesh_attributes(
     # Pin 頂点グループ引き継ぎ
     pin_weights = merged.vertex_pin_weights
     if len(pin_weights) == len(dst_mesh.vertices) and float(np.max(pin_weights)) > 1e-6:
-        pin_vg_name = ""
-        if hasattr(src_obj, "taremin_cloth"):
-            pin_vg_name = getattr(src_obj.taremin_cloth, "pin_vertex_group", "") or ""
-        if not pin_vg_name:
-            pin_vg_name = "Cloth_Pin"
-        vg_pin = dst_obj.vertex_groups.get(pin_vg_name) or dst_obj.vertex_groups.new(name=pin_vg_name)
+        eff_pin_name = pin_vg_name
+        if not eff_pin_name and hasattr(src_obj, "taremin_cloth"):
+            eff_pin_name = getattr(src_obj.taremin_cloth, "pin_vertex_group", "") or ""
+        if not eff_pin_name:
+            eff_pin_name = "Cloth_Pin"
+        vg_pin = dst_obj.vertex_groups.get(eff_pin_name) or dst_obj.vertex_groups.new(name=eff_pin_name)
         for vi, w in enumerate(pin_weights):
             fw = float(w)
             if fw > 1e-6:
                 vg_pin.add([vi], fw, 'REPLACE')
+
+    # 5. 非 Piece_* / 非 Pin ユーザー定義頂点グループを UV 空間転写で復元
+    if user_vg_captured is not None and len(dst_mesh.vertices) > 0:
+        n_new_verts = len(dst_mesh.vertices)
+        new_vert_uvs = np.zeros((n_new_verts, 2), dtype=np.float32)
+        has_face_uv = np.zeros(n_new_verts, dtype=bool)
+        short_piece_vert_uvs: dict[str, dict[int, np.ndarray]] = {}
+
+        def _accum_new_uvs(polys: np.ndarray, *, corner_uvs: np.ndarray, isl_ids: np.ndarray) -> None:
+            for poly, p_uv, isl_raw in zip(polys, corner_uvs, isl_ids):
+                p_name = island_to_piece_name.get(int(isl_raw))
+                short_name = (
+                    (p_name[len("Piece_"):] if p_name.startswith("Piece_") else p_name)
+                    if p_name
+                    else ""
+                )
+                uv_dict = short_piece_vert_uvs.setdefault(short_name, {}) if short_name else None
+                for k, vi_raw in enumerate(poly):
+                    vi = int(vi_raw)
+                    if 0 <= vi < n_new_verts:
+                        new_vert_uvs[vi] = p_uv[k]
+                        has_face_uv[vi] = True
+                        if uv_dict is not None and vi not in uv_dict:
+                            uv_dict[vi] = p_uv[k]
+
+        if n_quads > 0:
+            _accum_new_uvs(merged.quads, corner_uvs=merged.quad_corner_uvs, isl_ids=merged.quad_island_ids)
+        if n_tris > 0:
+            _accum_new_uvs(merged.triangles, corner_uvs=merged.tri_corner_uvs, isl_ids=merged.tri_island_ids)
+        short_piece_map = {
+            (k[len("Piece_"):] if k.startswith("Piece_") else k): v
+            for k, v in piece_name_to_verts.items()
+        }
+        apply_transferred_user_vertex_groups(
+            dst_obj,
+            captured_weights=user_vg_captured,
+            piece_vertex_map=short_piece_map,
+            new_vert_uvs=new_vert_uvs,
+            has_face_uv=has_face_uv,
+            n_new_verts=n_new_verts,
+            piece_vert_uvs=short_piece_vert_uvs,
+        )
+
+
+def _apply_remapped_elastic_and_string_settings(
+    op,
+    dst_obj,
+    *,
+    remapped_elastics: list,
+    had_string_parts: bool,
+) -> None:
+    """再マッピングされた伸縮バンド群を残余スケール付きで反映し、紐パーツ設定を安全にクリアする"""
+    dst_s = getattr(dst_obj, "taremin_cloth", None)
+    if dst_s is None:
+        return
+
+    if hasattr(dst_s, "elastic_groups"):
+        dst_s.elastic_groups.clear()
+        adjusted_names: list[str] = []
+        skipped_names: list[str] = []
+        fallback_names: list[str] = []
+        for item in remapped_elastics:
+            if not item.edge_indices:
+                skipped_names.append(item.spec.name)
+                continue
+            grp = dst_s.elastic_groups.add()
+            grp.name = item.spec.name
+            grp.scale = float(item.effective_scale)
+            grp.stiffness_multiplier = float(item.spec.stiffness_multiplier)
+            grp.shrink_rate = float(item.spec.shrink_rate)
+            grp.wait_sewing_closure = float(item.spec.wait_sewing_closure)
+            grp.pattern_source_id = item.spec.pattern_source_id
+            grp.enabled = bool(item.spec.enabled)
+            grp.color = tuple(item.spec.color)
+            grp.set_edge_indices(item.edge_indices)
+            if item.used_fallback_without_rest:
+                fallback_names.append(item.spec.name)
+            elif item.was_scale_adjusted:
+                adjusted_names.append(item.spec.name)
+
+        if len(dst_s.elastic_groups) == 0:
+            dst_s.active_elastic_group_index = 0
+        else:
+            dst_s.active_elastic_group_index = min(
+                max(0, int(getattr(dst_s, "active_elastic_group_index", 0))),
+                len(dst_s.elastic_groups) - 1,
+            )
+
+        if adjusted_names:
+            op.report(
+                {'INFO'},
+                i18n.trans("Adjusted elastic scale to residual target for: %s") % ", ".join(adjusted_names),
+            )
+        if fallback_names:
+            op.report(
+                {'WARNING'},
+                i18n.trans("Reset elastic scale to 1.0 (rest positions unavailable) for: %s") % ", ".join(fallback_names),
+            )
+        if skipped_names:
+            op.report(
+                {'WARNING'},
+                i18n.trans("Skipped elastic group with no matching edges: %s") % ", ".join(skipped_names),
+            )
+
+    if had_string_parts and hasattr(dst_s, "string_parts"):
+        dst_s.string_parts.clear()
+        dst_s.active_string_part_index = 0
+        op.report(
+            {'WARNING'},
+            i18n.trans("Cleared drawstring parts after quad remesh (topology changed)"),
+        )
 
 
 def _copy_taremin_cloth_settings(src_obj, dst_obj) -> None:
     """taremin_cloth プロパティグループの設定値をコピーする"""
     if not hasattr(src_obj, "taremin_cloth") or not hasattr(dst_obj, "taremin_cloth"):
         return
-    src_s = src_obj.taremin_cloth
-    dst_s = dst_obj.taremin_cloth
-    for prop in src_s.bl_rna.properties:
-        pid = prop.identifier
-        if pid == "rna_type" or prop.is_readonly:
-            continue
-        try:
-            setattr(dst_s, pid, getattr(src_s, pid))
-        except Exception:
-            pass
+    _copy_property_group_recursive(src_obj.taremin_cloth, dst_obj.taremin_cloth)
 
 
 class TAREMIN_OT_remesh_to_quad(Operator):
@@ -1206,29 +1551,35 @@ class TAREMIN_OT_remesh_to_quad(Operator):
     def poll(cls, context):
         if is_interactive_active():
             return False
-        from ..preferences import is_quad_remesh_enabled
-        if not is_quad_remesh_enabled(context):
-            return False
         obj = context.active_object
         return bool(obj and obj.type == 'MESH' and hasattr(obj, "taremin_cloth") and obj.taremin_cloth.is_cloth)
 
-    def execute(self, context):
-        obj = context.active_object
-        if not obj or obj.type != 'MESH':
-            return {'CANCELLED'}
+    def invoke(self, context, event):
+        self._from_ui = True
+        return context.window_manager.invoke_props_dialog(self, width=360)
 
+    def draw(self, context):
+        layout = self.layout
+        col = layout.column()
+        col.prop(self, "remesh_mode")
+        col.prop(self, "target_quad_size")
+        col.prop(self, "keep_structured_grid")
+        col.prop(self, "replace_original")
+
+    def _prepare_remesh_job(self, context, obj):
+        """入力検証・ソース抽出・アイランド分割を実行し、ジョブ辞書を返す"""
         try:
             import taremin_cloth_core as core
         except ImportError:
             self.report({'ERROR'}, i18n.trans("Core engine taremin_cloth_core is not available"))
-            return {'CANCELLED'}
+            return None
 
         if not hasattr(core, "remesh_cloth_to_quad_3d_ext"):
             self.report({'ERROR'}, i18n.trans("Quad remeshing is not supported in current core module"))
-            return {'CANCELLED'}
+            return None
 
-        import numpy as np
-        from ..utils.quad_remesh_prep import merge_island_outputs, prepare_quad_remesh_islands
+        from ..engine.cache import _waypoint_managers
+        from ..utils.quad_remesh_prep import prepare_quad_remesh_islands
 
         mesh = obj.data
         uv_layer = (
@@ -1238,50 +1589,125 @@ class TAREMIN_OT_remesh_to_quad(Operator):
         )
         if not uv_layer:
             self.report({'ERROR'}, i18n.trans("No UV map found for 2D pattern inverse mapping"))
-            return {'CANCELLED'}
+            return None
 
         src = _extract_quad_remesh_source_data(obj, mesh, uv_layer=uv_layer)
         if src is None:
             self.report({'WARNING'}, i18n.trans("Mesh contains no triangles to remesh"))
-            return {'CANCELLED'}
+            return None
 
-        try:
-            scene = prepare_quad_remesh_islands(
-                src["positions_3d"],
-                src["tris"],
-                triangle_uvs=src["tri_uvs"],
-                loose_edges=src["loose_edges"],
-                triangle_piece_ids=src["tri_pieces"],
-                triangle_material_indices=src["tri_mats"],
-                vertex_cloth_layers=src["vertex_layers"],
-                vertex_pin_weights=src["vertex_pins"],
-            )
-            island_outputs = []
-            for island in scene.islands:
-                out = core.remesh_cloth_to_quad_3d_ext(
-                    sim_positions_3d=island.positions_3d,
-                    sim_uvs_2d=island.uvs_2d,
-                    sim_triangles=island.triangles.astype(np.uint32),
-                    boundary_loop_2d=island.boundary_loop_2d,
-                    hole_loops_2d=island.hole_loops_2d,
-                    target_quad_size=self.target_quad_size,
-                    boundary_belt_loops=1,
-                    smoothing_iterations=10,
-                    keep_structured_when_possible=self.keep_structured_grid,
-                    target_size_in_3d=True,
+        wp_runtime_states = None
+        wp_mgr = _waypoint_managers.get(obj.name)
+        if wp_mgr is not None and getattr(wp_mgr, "states", None):
+            wp_runtime_states = [
+                (
+                    frozenset((int(st.seam.vert_a), int(st.seam.vert_b))),
+                    frozenset(int(x) for x in st.seam.waypoint_indices),
+                    bool(st.is_fully_closed),
+                    {int(x) for x in st.released_indices},
                 )
-                island_outputs.append(out)
+                for st in wp_mgr.states
+            ]
 
-            merged = merge_island_outputs(scene, island_outputs, mode=self.remesh_mode)
-        except Exception as e:
-            self.report({'ERROR'}, i18n.trans("Quad remesh failed: %s") % str(e))
-            return {'CANCELLED'}
+        thickness = float(getattr(getattr(obj, "taremin_cloth", None), "thickness", 0.005) or 0.005)
+        wp_merge_dist = max(0.015, thickness * 3.0)
 
-        # 新規メッシュ生成（Quads + 残余 Triangles + KeepPattern 用 Loose Edges）
+        scene = prepare_quad_remesh_islands(
+            src["world_positions_3d"],
+            src["tris"],
+            triangle_uvs=src["tri_uvs"],
+            loose_edges=src["loose_edges"],
+            triangle_piece_ids=src["tri_pieces"],
+            triangle_material_indices=src["tri_mats"],
+            triangle_use_smooth=src["tri_smooth"],
+            vertex_cloth_layers=src["vertex_layers"],
+            vertex_pin_weights=src["vertex_pins"],
+            waypoint_runtime_states=wp_runtime_states,
+            waypoint_merge_dist=wp_merge_dist,
+            is_deformed=src["is_deformed"],
+        )
+
+        # アイランドごとの元スムーズシェーディング過半数マップを取得（前処理時に O(T) 集計済み）
+        island_smooth_map: dict[int, bool] = {
+            isl.island_id: bool(isl.dominant_use_smooth) for isl in scene.islands
+        }
+
+        elastic_specs = _build_elastic_transfer_specs(scene, raw_elastic_groups=src["raw_elastic_groups"])
+
+        return {
+            "core": core,
+            "obj": obj,
+            "mesh": mesh,
+            "uv_layer_name": uv_layer.name,
+            "src": src,
+            "scene": scene,
+            "island_smooth_map": island_smooth_map,
+            "elastic_specs": elastic_specs,
+            "island_outputs": [],
+            "next_island_idx": 0,
+        }
+
+    def _run_island_step(self, job, island_idx: int) -> None:
+        """単一アイランドに対して Rust Quad リメッシュを実行する"""
+        import numpy as np
+
+        core = job["core"]
+        island = job["scene"].islands[island_idx]
+        kwargs = {}
+        if len(island.internal_points_2d) > 0:
+            kwargs["internal_points_2d"] = island.internal_points_2d
+            kwargs["internal_segments_2d"] = island.internal_segments_2d
+        out = core.remesh_cloth_to_quad_3d_ext(
+            sim_positions_3d=island.positions_3d,
+            sim_uvs_2d=island.uvs_2d,
+            sim_triangles=island.triangles.astype(np.uint32),
+            boundary_loop_2d=island.boundary_loop_2d,
+            hole_loops_2d=island.hole_loops_2d,
+            target_quad_size=self.target_quad_size,
+            boundary_belt_loops=1,
+            smoothing_iterations=10,
+            keep_structured_when_possible=self.keep_structured_grid,
+            target_size_in_3d=True,
+            **kwargs,
+        )
+        job["island_outputs"].append(out)
+
+    def _finalize_remesh_job(self, context, job) -> str:
+        """全アイランド出力を統合し、Blenderメッシュ・属性・キャッシュ・設定を確定する"""
+        import numpy as np
+        from ..utils.quad_remesh_prep import merge_island_outputs, remap_elastic_groups_to_quad_mesh
+
+        obj = job["obj"]
+        mesh = job["mesh"]
+        src = job["src"]
+        scene = job["scene"]
+        merged = merge_island_outputs(scene, job["island_outputs"], mode=self.remesh_mode)
+
+        # ワールド座標で計算した出力をローカル座標へ戻す
+        if not src["is_identity_world"] and len(merged.positions_3d) > 0:
+            inv_mat = np.linalg.inv(src["matrix_world"]).astype(np.float32)
+            local_pos = ((merged.positions_3d @ inv_mat[:3, :3].T) + inv_mat[:3, 3]).astype(np.float32)
+        else:
+            local_pos = merged.positions_3d
+
         quad_mesh = bpy.data.meshes.new(f"{obj.name}_Quad_Mesh")
         polys = [list(q) for q in merged.quads.tolist()] + [list(t) for t in merged.triangles.tolist()]
-        quad_mesh.from_pydata(merged.positions_3d.tolist(), merged.loose_edges, polys)
+        quad_mesh.from_pydata(local_pos.tolist(), merged.loose_edges, polys)
         quad_mesh.update()
+
+        mesh_edge_pairs = {
+            (min(int(e.vertices[0]), int(e.vertices[1])), max(int(e.vertices[0]), int(e.vertices[1]))): int(e.index)
+            for e in quad_mesh.edges
+        }
+        remapped_elastics = remap_elastic_groups_to_quad_mesh(
+            merged,
+            specs=job["elastic_specs"],
+            mesh_edge_pairs=mesh_edge_pairs,
+            is_deformed=src["is_deformed"],
+        )
+
+        is_keep = self.remesh_mode == 'KEEP_PATTERN'
+        has_loose = len(merged.loose_edges) > 0
 
         if self.replace_original:
             old_mesh = obj.data
@@ -1292,17 +1718,29 @@ class TAREMIN_OT_remesh_to_quad(Operator):
                 src_mesh=old_mesh,
                 merged=merged,
                 scene=scene,
-                uv_layer_name=uv_layer.name,
+                uv_layer_name=job["uv_layer_name"],
                 piece_vg_by_vert=src["piece_vg_by_vert"],
+                island_smooth_map=job["island_smooth_map"],
+                user_vg_captured=src["user_vg_captured"],
+                pin_vg_name=src["pin_vg_name"],
             )
             if hasattr(obj, "taremin_cloth"):
-                obj.taremin_cloth.enable_sewing = bool(
-                    self.remesh_mode == 'KEEP_PATTERN' and len(merged.loose_edges) > 0
-                )
+                obj.taremin_cloth.is_cloth = bool(is_keep)
+                obj.taremin_cloth.enable_sewing = bool(is_keep and has_loose)
+                if is_keep:
+                    obj.taremin_cloth.auto_triangulate_on_stop = False
+            _apply_remapped_elastic_and_string_settings(
+                self,
+                obj,
+                remapped_elastics=remapped_elastics,
+                had_string_parts=src["has_string_parts"],
+            )
+            _reset_object_cloth_caches_after_remesh(obj, context=context)
             if old_mesh is not None and old_mesh.users == 0:
                 bpy.data.meshes.remove(old_mesh)
-            self.report({'INFO'}, i18n.trans("Created quad mesh: %s") % obj.name)
-            return {'FINISHED'}
+            msg = i18n.trans("Created quad mesh: %s") % obj.name
+            self.report({'INFO'}, msg)
+            return msg
 
         quad_obj = bpy.data.objects.new(f"{obj.name}_Quad", quad_mesh)
         if obj.users_collection:
@@ -1311,28 +1749,212 @@ class TAREMIN_OT_remesh_to_quad(Operator):
         else:
             context.collection.objects.link(quad_obj)
 
-        quad_obj.matrix_world = obj.matrix_world.copy()
+        if obj.parent is not None:
+            quad_obj.parent = obj.parent
+            quad_obj.parent_type = obj.parent_type
+            quad_obj.parent_bone = obj.parent_bone
+            quad_obj.matrix_parent_inverse = obj.matrix_parent_inverse.copy()
+            quad_obj.rotation_mode = obj.rotation_mode
+            quad_obj.matrix_basis = obj.matrix_basis.copy()
+        else:
+            quad_obj.matrix_world = obj.matrix_world.copy()
+
         _copy_taremin_cloth_settings(obj, quad_obj)
+        _copy_compatible_modifiers(obj, quad_obj)
         _apply_merged_quad_mesh_attributes(
             obj,
             quad_obj,
             src_mesh=mesh,
             merged=merged,
             scene=scene,
-            uv_layer_name=uv_layer.name,
+            uv_layer_name=job["uv_layer_name"],
             piece_vg_by_vert=src["piece_vg_by_vert"],
+            island_smooth_map=job["island_smooth_map"],
+            user_vg_captured=src["user_vg_captured"],
+            pin_vg_name=src["pin_vg_name"],
         )
         if hasattr(quad_obj, "taremin_cloth"):
-            quad_obj.taremin_cloth.enable_sewing = bool(
-                self.remesh_mode == 'KEEP_PATTERN' and len(merged.loose_edges) > 0
+            quad_obj.taremin_cloth.is_cloth = bool(is_keep)
+            quad_obj.taremin_cloth.enable_sewing = bool(is_keep and has_loose)
+            if is_keep:
+                quad_obj.taremin_cloth.auto_triangulate_on_stop = False
+
+        if is_keep and hasattr(obj, "taremin_cloth"):
+            obj.taremin_cloth.is_cloth = False
+            self.report(
+                {'INFO'},
+                i18n.trans("Disabled cloth simulation on source object: %s") % obj.name,
             )
+
+        _apply_remapped_elastic_and_string_settings(
+            self,
+            quad_obj,
+            remapped_elastics=remapped_elastics,
+            had_string_parts=src["has_string_parts"],
+        )
 
         for o in context.selected_objects:
             o.select_set(False)
         quad_obj.select_set(True)
         context.view_layer.objects.active = quad_obj
 
-        self.report({'INFO'}, i18n.trans("Created quad mesh: %s") % quad_obj.name)
+        msg = i18n.trans("Created quad mesh: %s") % quad_obj.name
+        self.report({'INFO'}, msg)
+        return msg
+
+    def _cleanup_modal(self, context) -> None:
+        wm = getattr(context, "window_manager", None)
+        timer = getattr(self, "_timer", None)
+        if wm and timer is not None:
+            try:
+                wm.event_timer_remove(timer)
+            except Exception:
+                pass
+            self._timer = None
+
+        if wm and getattr(self, "_progress_active", False):
+            try:
+                wm.progress_end()
+            except Exception:
+                pass
+            self._progress_active = False
+
+        if wm and getattr(self, "_cursor_wait_set", False):
+            try:
+                cursor_restore = getattr(wm, "cursor_modal_restore", None)
+                if callable(cursor_restore):
+                    cursor_restore()
+            except Exception:
+                pass
+            self._cursor_wait_set = False
+
+        if hasattr(context, "workspace") and hasattr(context.workspace, "status_text_set"):
+            context.workspace.status_text_set(None)
+
+        clear_init_overlay_info()
+        tag_redraw_view3d(context)
+
+    def _update_modal_progress(self, context, *, step: int, total: int, msg_text: str) -> None:
+        wm = getattr(context, "window_manager", None)
+        if wm and getattr(self, "_progress_active", False):
+            try:
+                wm.progress_update(step)
+            except Exception:
+                pass
+        set_init_overlay_info(msg_text, step, total, can_cancel=True)
+        if hasattr(context, "workspace") and hasattr(context.workspace, "status_text_set"):
+            cancel_txt = i18n.trans("[Esc] Cancel")
+            context.workspace.status_text_set(f"{msg_text} ({step}/{total})  |  {cancel_txt}")
+        tag_redraw_view3d(context)
+
+    def modal(self, context, event):
+        if event.type == 'ESC':
+            self._cleanup_modal(context)
+            self._remesh_job = None
+            self.report({'INFO'}, i18n.trans("Quad remesh cancelled"))
+            return {'CANCELLED'}
+
+        if event.type != 'TIMER':
+            return {'RUNNING_MODAL'}
+
+        job = getattr(self, "_remesh_job", None)
+        if job is None:
+            self._cleanup_modal(context)
+            return {'CANCELLED'}
+
+        n_islands = len(job["scene"].islands)
+        total_steps = n_islands + 2
+        idx = job["next_island_idx"]
+
+        try:
+            if idx < n_islands:
+                self._run_island_step(job, idx)
+                job["next_island_idx"] = idx + 1
+                msg = i18n.trans("Remeshing pattern island %d / %d...") % (idx + 1, n_islands)
+                self._update_modal_progress(context, step=idx + 1, total=total_steps, msg_text=msg)
+                return {'RUNNING_MODAL'}
+
+            self._update_modal_progress(
+                context,
+                step=total_steps - 1,
+                total=total_steps,
+                msg_text=i18n.trans("Merging quad mesh and transferring attributes..."),
+            )
+            msg = self._finalize_remesh_job(context, job)
+            self._cleanup_modal(context)
+            self._remesh_job = None
+            set_toast_overlay_info(msg, duration=2.0)
+            tag_redraw_view3d(context)
+            return {'FINISHED'}
+        except Exception as e:
+            self._cleanup_modal(context)
+            self._remesh_job = None
+            self.report({'ERROR'}, i18n.trans("Quad remesh failed: %s") % str(e))
+            return {'CANCELLED'}
+
+    def execute(self, context):
+        obj = context.active_object
+        if not obj or obj.type != 'MESH':
+            return {'CANCELLED'}
+
+        if context.mode != 'OBJECT':
+            if bpy.ops.object.mode_set.poll():
+                bpy.ops.object.mode_set(mode='OBJECT')
+            else:
+                self.report({'WARNING'}, i18n.trans("Please switch to Object Mode before remeshing"))
+                return {'CANCELLED'}
+
+        use_modal = bool(getattr(self, "_from_ui", False) and not getattr(bpy.app, "background", False))
+        self._from_ui = False
+
+        try:
+            job = self._prepare_remesh_job(context, obj)
+        except Exception as e:
+            self.report({'ERROR'}, i18n.trans("Quad remesh failed: %s") % str(e))
+            return {'CANCELLED'}
+        if job is None:
+            return {'CANCELLED'}
+
+        if use_modal:
+            wm = context.window_manager
+            total_steps = len(job["scene"].islands) + 2
+            self._remesh_job = job
+            self._timer = None
+            self._progress_active = False
+            self._cursor_wait_set = False
+            try:
+                wm.progress_begin(0, total_steps)
+                self._progress_active = True
+            except Exception:
+                pass
+            try:
+                cursor_set = getattr(wm, "cursor_modal_set", None)
+                if callable(cursor_set):
+                    cursor_set('WAIT')
+                    self._cursor_wait_set = True
+            except Exception:
+                pass
+
+            self._update_modal_progress(
+                context,
+                step=0,
+                total=total_steps,
+                msg_text=i18n.trans("Preparing quad remesh..."),
+            )
+            self._timer = wm.event_timer_add(0.001, window=context.window)
+            wm.modal_handler_add(self)
+            return {'RUNNING_MODAL'}
+
+        try:
+            for idx in range(len(job["scene"].islands)):
+                self._run_island_step(job, idx)
+            msg = self._finalize_remesh_job(context, job)
+        except Exception as e:
+            self.report({'ERROR'}, i18n.trans("Quad remesh failed: %s") % str(e))
+            return {'CANCELLED'}
+
+        set_toast_overlay_info(msg, duration=2.0)
+        tag_redraw_view3d(context)
         return {'FINISHED'}
 
 

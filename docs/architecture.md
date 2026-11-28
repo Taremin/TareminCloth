@@ -1293,10 +1293,10 @@ graph TD
    - `spade` による Constrained Delaunay Triangulation (CDT) と重心 Winding Number 凹形状内外判定。
    - 境界頂点 `0..B` の座標・順序を保持（外周長・面積保存）および内部拘束線（`internal_constraints`）の強制維持（Edge Collapse 時の Link Condition および境界・内部拘束保護を含む）。
    - エッジ分割・縮約・Delaunay flip・ラプラシアン平滑化によるスリバー三角形の解消（最小角目標 $`\ge 18^\circ`$）。
-8. **プロダクションQuadリメッシュ & 3D Barycentric 逆写像 (`crates/cloth_core/src/quad_remesh.rs`, `python/taremin_cloth/utils/quad_remesh_prep.py`)**:
-   - 実験的機能フラグ `enable_quad_remesh`（プリファレンス > 実験的機能、既定無効）で UI およびオペレーター `poll()` をゲート制御。
-   - Python 前処理 (`prepare_quad_remesh_islands`) による UV アイランド分割・半辺境界トレース（バタフライ頂点最小角分岐）・ネスト深度による外周/穴分類・縫い目トポロジー抽出。
-   - Rust 拡張 API (`remesh_cloth_to_quad_3d_ext_core` / `QuadRemeshOptions`) による入力検証、3D 平均エッジ長基準の UV スケール換算 (`target_size_in_3d`)、外周 CCW / 穴 CW 正規化と鏡像 UV 出力巻き順反転 (`flip_output_winding`)。
+8. **プロダクションQuadリメッシュ & 3D Barycentric 逆写像 (`crates/cloth_core/src/quad_remesh.rs`, `python/taremin_cloth/utils/{quad_remesh_prep.py,weight_transfer.py}`, `ops/pattern.py`)**:
+   - 通常機能（`TAREMIN_OT_remesh_to_quad`）として、`invoke_props_dialog` 確認・Object モードガード・タイマー駆動モーダル HUD 進捗表示（`set_init_overlay_info` + `wm.progress_*`、`Esc` キャンセル、完了トースト `set_toast_overlay_info`）を提供。オブジェクト変換行列（非一様スケール含む）補正・親子関係/仕上げ用モディファイア（`SOLIDIFY`/`SUBSURF`/`WEIGHTED_NORMAL`）複製・スムーズシェーディング引き継ぎ・`is_cloth` 自動切替（`STATIC_MERGED` は `False`、`KEEP_PATTERN` は出力 `True`・`auto_triangulate_on_stop=False`、非置換時は元を `False`）を実行し、`replace_original=True` では `clear_simulator_for_object`（`clear_collider_cache_for_sim` による `id(sim)` 再利用誤ヒット防止含む）・バックアップ/カスタムプロパティ破棄・レスト座標再確定を一括実施。
+   - Python 前処理 (`prepare_quad_remesh_islands`) による UV アイランド分割・半辺境界トレース（バタフライ頂点最小角分岐）・ネスト深度による外周/穴分類・内部拘束点/線分抽出（`internal_points_2d`, `internal_segments_2d`, `internal_orig_vi`）・縫い目トポロジー抽出、および `simplify_released_waypoint_seams` による `BONE_WRAP` 解放済み（部分・全解放）ウェイポイントのランタイム状態／ワールド空間幾何ベース簡約化。
+   - Rust 拡張 API (`remesh_cloth_to_quad_3d_with_internals_core` / `remesh_cloth_to_quad_3d_ext_core` / `QuadRemeshOptions` / `QuadRemeshOutput.internal_vertex_indices`) による入力検証、3D 平均エッジ長基準の UV スケール換算 (`target_size_in_3d`)、外周 CCW / 穴 CW 正規化と鏡像 UV 出力巻き順反転 (`flip_output_winding`)、および内部制約（ベルト距離制限・ロールバック・グリッドクリアランス判定・CDT 注入・保護辺・平滑化固定）を実装。
    - 穴なし・厳密凸 4 辺形・境界辺長比 `0.65..=1.5` かつ TFI/平滑化後の全頂点領域内＆凸 CCW 検証に合格した場合のみ構造化グリッドを生成し、それ以外は Hybrid Quad（ベルト棄却時のロールバック、マイター/折り返し/非隣接距離/内角 `[20°, 160°]`/自己交差ガード付き境界ベルト＋内部正方グリッド＋`spade` CDT＋Greedy ＆ 増加路 2-opt 三角形ペアリング＋角 `[22°, 158°]` ガード付き平滑化）へフォールバック。
-   - `BarycentricMapper`（参照三角形のみの AABB、ハッシュ上限 `256` クランプ、空ガードおよび真の三角形最近接点 `closest_barycentric_on_triangle_2d` による境界外フォールバック）で 3D 逆写像。
-   - Python 後処理 (`merge_island_outputs`) で `STATIC_MERGED`（縫合クラスタ・UV シームの 3D 重心統合、`enable_sewing=False`）および `KEEP_PATTERN`（アイランド分離・縫合 Loose Edge / `WaypointSeam` 中継点チェーン再構築、`enable_sewing=True`）に対応。
+   - `BarycentricMapper`（参照三角形のみの AABB、ハッシュ上限 `256` クランプ、空ガードおよび真の三角形最近接点 `closest_barycentric_on_triangle_2d` による境界外フォールバック）で 3D 逆写像し、ピン・伸縮グループ（`remap_elastic_groups_to_quad_mesh` による 2 段階写像＋`compute_residual_elastic_scale` 残余スケール算出）・ユーザー頂点グループ（`weight_transfer.py` 共通 UV 重心補間、設定複製時 `update` コールバック上書き復元付き）を再構築。
+   - Python 後処理 (`merge_island_outputs`) で `STATIC_MERGED`（縫合クラスタ・UV シームの 3D 重心統合、`~1.0mm` 外向き法線オフセット密着、重複スリバー面除外＋孤立頂点再コンパクション、`enable_sewing=False`）および `KEEP_PATTERN`（アイランド分離・1対1 内部線/外周 Loose Edge・`WaypointSeam` 中継点チェーン再構築、`enable_sewing=True`）に対応。

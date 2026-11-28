@@ -101,6 +101,23 @@ def clear_collider_cache():
         pass
 
 
+def clear_collider_cache_for_sim(sim):
+    """特定シミュレータインスタンスに紐づく `id(sim)` 単位のコライダー・SDFキャッシュを破棄する。"""
+    if sim is None:
+        return
+    sim_id = id(sim)
+    _collider_cache.pop(sim_id, None)
+    _bone_sdf_cache.pop(sim_id, None)
+    _bone_sdf_signatures.pop(sim_id, None)
+    _last_sync_info.pop(sim_id, None)
+    stale_warn = [
+        k for k in _bone_sdf_multi_warned
+        if isinstance(k, tuple) and len(k) > 0 and k[0] == sim_id
+    ]
+    for k in stale_warn:
+        _bone_sdf_multi_warned.discard(k)
+
+
 def _resolve_scene_object(name_or_obj, scene):
     """オブジェクト名（または後方互換のためオブジェクト本体）から生存中のシーンオブジェクトを解決する。"""
     if name_or_obj is None:

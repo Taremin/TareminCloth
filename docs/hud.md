@@ -37,8 +37,8 @@
 |---|---|---|---|
 | Status | FPS、縫合フェーズ | `ops/interactive.py` + `engine/sewing_priority` | interactive中、`show_fps_overlay` |
 | Guidance | 1段目=コンテキストキー、2段目=ツール状態 | 各ブラシの `hud_info()`（下記） | interactive中、`show_hud_help` |
-| Progress | ベイク/起動準備/ドレープ進捗 | `ops/bake.py` / `ops/interactive` / `ops/basic` | 対応処理中のみ |
-| Toast | 一瞬ドレープ収束完了などの完了通知 | `ops/basic.py` / `drawing.set_toast_overlay_info` | 完了後 1.8〜2.0秒間 |
+| Progress | ベイク/起動準備/ドレープ/Quadリメッシュ進捗 | `ops/bake.py` / `ops/interactive` / `ops/basic` / `ops/pattern.py` | 対応処理中のみ |
+| Toast | 一瞬ドレープやQuadリメッシュ完了等の通知 | `ops/basic.py` / `ops/pattern.py` / `drawing.set_toast_overlay_info` | 完了後 1.8〜2.0秒間 |
 | Spatial | ピン/グラブ/縫合辺/Elastic/ブラシ円 | `brush/*`、`drawing.draw_callback_3d` | interactive中、個別トグルに従う |
 
 ### Guidance ブラシ表示仕様（UX起点・現状追従しない）
@@ -57,5 +57,5 @@
 
 ## 6. 配置
 - 上部: FPSアンカー5択（既定TOP_CENTER）→縫合は直下スタック。
-- 下部中央: Guidance・Progress（ベイク/起動準備）・Toast は排他表示（優先順: Bake > Init > Toast > Guidance、同時表示しない）。
+- 下部中央: Guidance・Progress（ベイク/起動準備/Quadリメッシュ等）・Toast は排他表示（優先順: Bake > Init > Toast > Guidance、同時表示しない）。
 - 3Dは `overlay_depth_test` 既定OFF、`apply_view_depth_bias` 併用は維持。

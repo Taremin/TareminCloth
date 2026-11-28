@@ -32,7 +32,7 @@ use cloth_core::{
     ray_plane_hit as core_ray_plane_hit,
     remesh_pattern_2d_core as core_remesh_pattern_2d,
     remesh_cloth_to_quad_3d_core as core_remesh_cloth_to_quad_3d,
-    remesh_cloth_to_quad_3d_ext_core as core_remesh_cloth_to_quad_3d_ext,
+    remesh_cloth_to_quad_3d_with_internals_core as core_remesh_cloth_to_quad_3d_with_internals,
     QuadRemeshOptions as CoreQuadRemeshOptions,
     QuadRemeshOutput as CoreQuadRemeshOutput,
 };
@@ -3389,6 +3389,17 @@ fn parse_array_nx2_f32(arr: &PyReadonlyArray2<f32>, name: &str) -> PyResult<Vec<
     Ok(arr.as_array().rows().into_iter().map(|r| [r[0], r[1]]).collect())
 }
 
+fn parse_array_nx2_u32(arr: &PyReadonlyArray2<u32>, name: &str) -> PyResult<Vec<[u32; 2]>> {
+    let shape = arr.shape();
+    if shape[1] != 2 {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "{name} の列数は 2 である必要があります (指定: {})",
+            shape[1]
+        )));
+    }
+    Ok(arr.as_array().rows().into_iter().map(|r| [r[0], r[1]]).collect())
+}
+
 fn parse_array_nx3_u32(arr: &PyReadonlyArray2<u32>, name: &str) -> PyResult<Vec<[u32; 3]>> {
     let shape = arr.shape();
     if shape[1] != 3 {
@@ -3453,6 +3464,10 @@ fn quad_remesh_output_to_pydict<'py>(
     let py_bnd = PyArray1::from_vec(py, output.boundary_vertex_indices);
     out_dict.set_item("boundary_vertex_indices", py_bnd)?;
 
+    // internal_vertex_indices: [P]
+    let py_int = PyArray1::from_vec(py, output.internal_vertex_indices);
+    out_dict.set_item("internal_vertex_indices", py_int)?;
+
     Ok(out_dict)
 }
 
@@ -3496,7 +3511,7 @@ fn remesh_cloth_to_quad_3d<'py>(
     quad_remesh_output_to_pydict(py, output)
 }
 
-/// 穴・3Dスケール換算・構造化制御に対応した拡張 Quad リメッシュ関数
+/// 穴・3Dスケール換算・構造化制御・内部拘束線に対応した拡張 Quad リメッシュ関数
 #[pyfunction]
 #[pyo3(signature = (
     sim_positions_3d,
@@ -3508,7 +3523,9 @@ fn remesh_cloth_to_quad_3d<'py>(
     boundary_belt_loops=1,
     smoothing_iterations=10,
     keep_structured_when_possible=true,
-    target_size_in_3d=true
+    target_size_in_3d=true,
+    internal_points_2d=None,
+    internal_segments_2d=None
 ))]
 #[allow(clippy::too_many_arguments)]
 fn remesh_cloth_to_quad_3d_ext<'py>(
@@ -3523,6 +3540,8 @@ fn remesh_cloth_to_quad_3d_ext<'py>(
     smoothing_iterations: u32,
     keep_structured_when_possible: bool,
     target_size_in_3d: bool,
+    internal_points_2d: Option<PyReadonlyArray2<f32>>,
+    internal_segments_2d: Option<PyReadonlyArray2<u32>>,
 ) -> PyResult<Bound<'py, PyDict>> {
     let pos_3d = parse_array_nx3_f32(&sim_positions_3d, "sim_positions_3d")?;
     let uvs_2d = parse_array_nx2_f32(&sim_uvs_2d, "sim_uvs_2d")?;
@@ -3536,12 +3555,23 @@ fn remesh_cloth_to_quad_3d_ext<'py>(
         }
     }
 
-    let output = core_remesh_cloth_to_quad_3d_ext(
+    let int_pts = match internal_points_2d {
+        Some(ref arr) => parse_array_nx2_f32(arr, "internal_points_2d")?,
+        None => Vec::new(),
+    };
+    let int_segs = match internal_segments_2d {
+        Some(ref arr) => parse_array_nx2_u32(arr, "internal_segments_2d")?,
+        None => Vec::new(),
+    };
+
+    let output = core_remesh_cloth_to_quad_3d_with_internals(
         &pos_3d,
         &uvs_2d,
         &tris,
         &boundary,
         &holes,
+        &int_pts,
+        &int_segs,
         CoreQuadRemeshOptions {
             target_quad_size,
             boundary_belt_loops,

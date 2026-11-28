@@ -18,10 +18,10 @@ Blender 3.6 LTS / 4.x / 5.x 向けの **GPU XPBD（Extended Position-Based Dynam
   - **`Document` ベースの 2D キャンバスエディタ (`POST_PIXEL`)**: 3D ビューポート上に重ねた専用 2D キャンバスで、ベジェ曲線編集・任意位置ノード挿入・分割・ダーツ・ノッチ（合印）・鎖縫合・下絵画像参照・Undo/Redo（最大 50 件）を実行可能。
   - **2D 等方性三角リメッシュ & 縫合・ノッチ同期**: ピース境界や内部拘束線・ノッチ位置を保持したまま Rust 2D CDT と Botsch-Kobbelt 等方性リメッシュで三角形分割し、縫合ペア間の分割数を同期（`BONE_WRAP` 指定時はボーン裏回りの迂回中継ガイドを生成）。
   - **非破壊 3D 衣装ビルド & 配置連携**: ボーン追従平面配置や非ボーン向けクイック配置プリセット／3D プロキシ配置、UV レイヤー（`UVMap_Pattern`）・`cloth_layer` 属性・既存ピンウェイト補間引き継ぎを備え、単一メッシュへ非破壊（In-Place）統合ビルド。
-- **⏹️ プロダクションQuadリメッシュ & 3D逆写像 (Production Quad Remeshing [実験的機能])**:
-  - プリファレンス > 実験的機能（`enable_quad_remesh`）から有効化。シミュレーション後の布メッシュから、外周 Boundary Quad Belt を保持した構造化 / Hybrid Quad トポロジーを生成し、`STATIC_MERGED`（縫合済み単一メッシュ化）および `KEEP_PATTERN`（縫い目維持）に対応。
-  - 2D空間ハッシュによる高速 Point-In-Triangle 重心座標逆写像により、シワやドレープの曲面形状（誤差 1.5mm 未満を目標）を再現。
-  - 縫合ペア境界の 3D 中点スナップにより、UV アイランドを独立維持したまま縫い目ギャップを抑制（接合頂点を 3D 中点へ統合）。
+- **⏹️ プロダクションQuadリメッシュ & 3D逆写像 (Production Quad Remeshing)**:
+  - 型紙からビルド・シミュレーションした布メッシュに対し、`invoke` 確認ダイアログとモーダル HUD 進捗表示（`[Esc]` キャンセル可）付きで、外周 Boundary Quad Belt を保持した構造化 / Hybrid Quad トポロジーを生成。`STATIC_MERGED`（縫合済み静止メッシュ化、`is_cloth=False`）および `KEEP_PATTERN`（縫い目・布設定を維持して再シミュレーション可能）に対応。
+  - 2D空間ハッシュによる高速 Point-In-Triangle 重心座標逆写像により、シワやドレープの曲面形状（誤差 1.5mm 未満を目標）を再現し、ピン・伸縮グループ（残余スケール引き継ぎ）・カスタム頂点グループを UV 転送・再構築。
+  - ポケット等の内部線縫合（Rust 内部点/線分制約維持＋`STATIC_MERGED` 時 ~1.0mm 外向き法線オフセット密着＋重複スリバー面/孤立頂点除去）および `BONE_WRAP` 解放済みウェイポイントの簡約化に対応。
 
 
 - **🛡️ 剛体 & メッシュコライダー (SDF & Triangle Mesh Collision)**:

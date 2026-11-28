@@ -90,9 +90,7 @@ def _draw_pattern_drafting_box(layout, context) -> None:
 
     row_extra = box_pattern.row(align=True)
     row_extra.operator("taremin_cloth.set_reference_image", text=i18n.trans("Reference Image"), icon='IMAGE_DATA')
-    from .preferences import is_quad_remesh_enabled
-    if is_quad_remesh_enabled(context):
-        row_extra.operator("taremin_cloth.remesh_to_quad", text=i18n.trans("Remesh to Quad"), icon='MOD_REMESH')
+    row_extra.operator("taremin_cloth.remesh_to_quad", text=i18n.trans("Remesh to Quad"), icon='MOD_REMESH')
 
     ref_info = _get_panel_reference_image_info(scene)
     if ref_info is not None:

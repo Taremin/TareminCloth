@@ -5,15 +5,15 @@
 //! 外周 Boundary Quad Belt を保持した Quad トポロジーメッシュを生成し、
 //! 重心座標逆写像により 3D ドレープ曲面を高精度に復元する。
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use spade::handles::FixedVertexHandle;
 use spade::{ConstrainedDelaunayTriangulation, Point2, Triangulation};
 
 use crate::geometry_2d::{
     is_point_in_polygon_with_holes, is_point_strictly_inside_polygon_with_holes,
     is_strictly_convex_ccw_quad, point_to_segment_dist_sq, polygon_signed_area_2d,
-    segments_properly_intersect_2d, triangle_min_angle_rad, triangle_signed_area_2d,
-    winding_number_2d,
+    segments_intersect_2d, segments_properly_intersect_2d, triangle_min_angle_rad,
+    triangle_signed_area_2d, winding_number_2d,
 };
 
 /// Quad リメッシュ結果構造体
@@ -24,6 +24,7 @@ pub struct QuadRemeshOutput {
     pub quads: Vec<[u32; 4]>,
     pub triangles: Vec<[u32; 3]>,
     pub boundary_vertex_indices: Vec<u32>,
+    pub internal_vertex_indices: Vec<u32>,
 }
 
 /// 2D 空間ハッシュによる Barycentric 逆写像アクセラレータ
@@ -502,6 +503,30 @@ pub fn remesh_cloth_to_quad_3d_ext_core(
     hole_loops_2d: &[Vec<[f32; 2]>],
     options: QuadRemeshOptions,
 ) -> Result<QuadRemeshOutput, String> {
+    remesh_cloth_to_quad_3d_with_internals_core(
+        sim_positions_3d,
+        sim_uvs_2d,
+        sim_triangles,
+        boundary_loop_2d,
+        hole_loops_2d,
+        &[],
+        &[],
+        options,
+    )
+}
+
+/// 内部拘束点・内部拘束線分対応の拡張 Quad リメッシュ実行関数
+#[allow(clippy::too_many_arguments)]
+pub fn remesh_cloth_to_quad_3d_with_internals_core(
+    sim_positions_3d: &[[f32; 3]],
+    sim_uvs_2d: &[[f32; 2]],
+    sim_triangles: &[[u32; 3]],
+    boundary_loop_2d: &[[f32; 2]],
+    hole_loops_2d: &[Vec<[f32; 2]>],
+    internal_points_2d: &[[f32; 2]],
+    internal_segments_2d: &[[u32; 2]],
+    options: QuadRemeshOptions,
+) -> Result<QuadRemeshOutput, String> {
     validate_quad_remesh_inputs(
         sim_positions_3d,
         sim_uvs_2d,
@@ -510,6 +535,21 @@ pub fn remesh_cloth_to_quad_3d_ext_core(
         hole_loops_2d,
         options.target_quad_size,
     )?;
+
+    for (pi, p) in internal_points_2d.iter().enumerate() {
+        if !p[0].is_finite() || !p[1].is_finite() {
+            return Err(format!("内部拘束頂点 {pi} の UV 座標に非有限値が含まれています"));
+        }
+    }
+    let n_int_pts = internal_points_2d.len() as u32;
+    for (si, seg) in internal_segments_2d.iter().enumerate() {
+        if seg[0] >= n_int_pts || seg[1] >= n_int_pts {
+            return Err(format!(
+                "内部拘束線分 {si} が範囲外の内部頂点 ({:?}, 頂点数 {n_int_pts}) を参照しています",
+                seg
+            ));
+        }
+    }
 
     let outer_area = polygon_signed_area_2d(boundary_loop_2d);
     if outer_area.abs() < 1e-12 {
@@ -561,8 +601,12 @@ pub fn remesh_cloth_to_quad_3d_ext_core(
         work_holes.push(h_pts);
     }
 
-    // 構造化グリッド経路の適用判定
-    if options.keep_structured_when_possible && work_holes.is_empty() {
+    // 構造化グリッド経路の適用判定（穴・内部拘束なしの場合のみ）
+    if options.keep_structured_when_possible
+        && work_holes.is_empty()
+        && internal_points_2d.is_empty()
+        && internal_segments_2d.is_empty()
+    {
         let corners = detect_loop_corners(&work_outer);
         if corners.len() == 4 {
             let c0 = corners[0];
@@ -610,12 +654,14 @@ pub fn remesh_cloth_to_quad_3d_ext_core(
         }
     }
 
-    // 一般多角形・凹形・穴あり向け Hybrid Quad 充填
+    // 一般多角形・凹形・穴あり・内部拘束あり向け Hybrid Quad 充填
     let mut out = generate_hybrid_quad_dominant(
         boundary_loop_2d,
         &work_outer,
         &work_outer_orig_indices,
         &work_holes,
+        internal_points_2d,
+        internal_segments_2d,
         target_uv_size,
         options.boundary_belt_loops,
         options.smoothing_iterations,
@@ -807,6 +853,7 @@ fn try_generate_structured_quad_grid(
         quads,
         triangles: Vec::new(),
         boundary_vertex_indices,
+        internal_vertex_indices: Vec::new(),
     })
 }
 
@@ -818,6 +865,8 @@ fn build_safe_boundary_belt_for_loop(
     domain_outer: &[[f32; 2]],
     domain_holes: &[Vec<[f32; 2]>],
     obstacle_loops: &[&[[f32; 2]]],
+    internal_points_2d: &[[f32; 2]],
+    internal_segments_2d: &[[u32; 2]],
     target_uv_size: f32,
     out_uvs_2d: &mut Vec<[f32; 2]>,
     quads: &mut Vec<[u32; 4]>,
@@ -878,7 +927,7 @@ fn build_safe_boundary_belt_for_loop(
             }
         };
 
-        // 隣接しない境界辺までの最短距離を調べ、反対側壁との衝突を防ぐ (0.42倍上限)
+        // 隣接しない境界辺および内部拘束点・線分までの最短距離を調べ、衝突を防ぐ (0.40倍上限)
         let mut min_non_adj_d2 = f32::INFINITY;
         for &obs in obstacle_loops {
             let m = obs.len();
@@ -893,6 +942,20 @@ fn build_safe_boundary_belt_for_loop(
                 if d2 < min_non_adj_d2 {
                     min_non_adj_d2 = d2;
                 }
+            }
+        }
+        for &ip in internal_points_2d {
+            let d2 = (curr[0] - ip[0]) * (curr[0] - ip[0]) + (curr[1] - ip[1]) * (curr[1] - ip[1]);
+            if d2 > 1e-10 && d2 < min_non_adj_d2 {
+                min_non_adj_d2 = d2;
+            }
+        }
+        for &[sa, sb] in internal_segments_2d {
+            let pa = internal_points_2d[sa as usize];
+            let pb = internal_points_2d[sb as usize];
+            let d2 = point_to_segment_dist_sq(curr, pa, pb);
+            if d2 > 1e-10 && d2 < min_non_adj_d2 {
+                min_non_adj_d2 = d2;
             }
         }
         let non_adj_limit = if min_non_adj_d2.is_finite() {
@@ -934,6 +997,42 @@ fn build_safe_boundary_belt_for_loop(
             }
         }
 
+        // 内部拘束点・線分と近接・交差するベルト頂点を無効化（内部線周辺をCDT残余領域へ残す）
+        if !internal_points_2d.is_empty() || !internal_segments_2d.is_empty() {
+            let int_clear = (target_uv_size * 0.35).max(1e-5);
+            let int_clear_sq = int_clear * int_clear;
+            for i in 0..n {
+                if !active[i] {
+                    continue;
+                }
+                let p = cand_pts[i];
+                let mut conflicts = false;
+                for &ip in internal_points_2d {
+                    let d2 = (p[0] - ip[0]) * (p[0] - ip[0]) + (p[1] - ip[1]) * (p[1] - ip[1]);
+                    if d2 < int_clear_sq {
+                        conflicts = true;
+                        break;
+                    }
+                }
+                if !conflicts {
+                    for &[sa, sb] in internal_segments_2d {
+                        let pa = internal_points_2d[sa as usize];
+                        let pb = internal_points_2d[sb as usize];
+                        if point_to_segment_dist_sq(p, pa, pb) < int_clear_sq
+                            || segments_properly_intersect_2d(loop_pts[i], p, pa, pb, 1e-6)
+                        {
+                            conflicts = true;
+                            break;
+                        }
+                    }
+                }
+                if conflicts {
+                    active[i] = false;
+                    cand_pts[i] = loop_pts[i];
+                }
+            }
+        }
+
         // 各ベルトパネルが厳密凸 CCW Quad / 正面積 Tri になるか検証し、違反する頂点を無効化
         let mut changed = true;
         let mut iter = 0;
@@ -947,7 +1046,7 @@ fn build_safe_boundary_belt_for_loop(
                 }
                 let b0 = loop_pts[i];
                 let b1 = loop_pts[next_i];
-                let valid = if active[i] && active[next_i] {
+                let mut valid = if active[i] && active[next_i] {
                     is_strictly_convex_ccw_quad(b0, b1, cand_pts[next_i], cand_pts[i], 1e-12)
                         && quad_angles_within(
                             [b0, b1, cand_pts[next_i], cand_pts[i]],
@@ -959,6 +1058,43 @@ fn build_safe_boundary_belt_for_loop(
                 } else {
                     triangle_signed_area_2d(b0, b1, cand_pts[next_i]) > 1e-12
                 };
+                if valid && (!internal_points_2d.is_empty() || !internal_segments_2d.is_empty()) {
+                    // ベルト内側辺が内部拘束線分を跨いだり、ベルトパネルが内部点を取り込んだりしないこと
+                    let seg_hit = internal_segments_2d.iter().any(|&[sa, sb]| {
+                        let pa = internal_points_2d[sa as usize];
+                        let pb = internal_points_2d[sb as usize];
+                        segments_intersect_2d(cand_pts[i], cand_pts[next_i], pa, pb, 1e-6)
+                    });
+                    if seg_hit {
+                        valid = false;
+                    } else if !internal_points_2d.is_empty() {
+                        let (poly_buf, poly_len): ([[f32; 2]; 4], usize) = if active[i] && active[next_i] {
+                            ([b0, b1, cand_pts[next_i], cand_pts[i]], 4)
+                        } else if active[i] {
+                            ([b0, b1, cand_pts[i], [0.0, 0.0]], 3)
+                        } else {
+                            ([b0, b1, cand_pts[next_i], [0.0, 0.0]], 3)
+                        };
+                        let poly_cell = &poly_buf[..poly_len];
+                        if internal_points_2d.iter().any(|&ip| {
+                            let near_b0 = (ip[0] - b0[0]).hypot(ip[1] - b0[1]) <= 1e-5;
+                            let near_b1 = (ip[0] - b1[0]).hypot(ip[1] - b1[1]) <= 1e-5;
+                            if near_b0 || near_b1 {
+                                return false;
+                            }
+                            if winding_number_2d(ip, poly_cell) != 0 {
+                                return true;
+                            }
+                            // 元外周辺 (k==0: b0->b1) 以外のベルト辺上に内部点が乗る境界ケースでも衝突とみなし退避する
+                            (1..poly_len).any(|k| {
+                                point_to_segment_dist_sq(ip, poly_cell[k], poly_cell[(k + 1) % poly_len])
+                                    <= 1e-10
+                            })
+                        }) {
+                            valid = false;
+                        }
+                    }
+                }
                 if !valid {
                     if active[i] {
                         active[i] = false;
@@ -1145,10 +1281,11 @@ fn evaluate_triangle_pair_quad(
     Some(0.70 * angle_quality + 0.30 * aspect + degree_bonus)
 }
 
-/// 隣接三角形ペアの最適マッチング + 長さ3の増加路スワップによる Quad 化
+/// 隣接三角形ペアの最適マッチング + 長さ3の増加路スワップによる Quad 化（保護辺を跨ぐペアリング禁止）
 fn pair_cdt_triangles_to_quads(
     uvs: &[[f32; 2]],
     cdt_tris: &[[u32; 3]],
+    protected_edges: &HashSet<(u32, u32)>,
 ) -> (Vec<[u32; 4]>, Vec<[u32; 3]>) {
     let nt = cdt_tris.len();
     if nt == 0 {
@@ -1167,10 +1304,10 @@ fn pair_cdt_triangles_to_quads(
         }
     }
 
-    // 各三角形の隣接三角形数（孤立しやすい低次数三角形のペアリング優遇用）
+    // 各三角形の隣接三角形数（孤立しやすい低次数三角形のペアリング優遇用。保護辺は除外）
     let mut tri_degree = vec![0_usize; nt];
-    for inc in edge_map.values() {
-        if inc.len() == 2 {
+    for (&key, inc) in &edge_map {
+        if inc.len() == 2 && !protected_edges.contains(&key) {
             tri_degree[inc[0].0] += 1;
             tri_degree[inc[1].0] += 1;
         }
@@ -1187,8 +1324,8 @@ fn pair_cdt_triangles_to_quads(
     let mut candidates = Vec::new();
     let mut adj_edges: Vec<Vec<(usize, usize)>> = vec![Vec::new(); nt];
 
-    for inc in edge_map.values() {
-        if inc.len() != 2 {
+    for (&key, inc) in &edge_map {
+        if inc.len() != 2 || protected_edges.contains(&key) {
             continue;
         }
         let (t1, u1, v1, w1) = inc[0];
@@ -1463,6 +1600,8 @@ fn generate_hybrid_quad_dominant(
     work_outer: &[[f32; 2]],
     work_outer_orig_indices: &[u32],
     work_holes: &[Vec<[f32; 2]>],
+    internal_points_2d: &[[f32; 2]],
+    internal_segments_2d: &[[u32; 2]],
     target_uv_size: f32,
     boundary_belt_loops: u32,
     smoothing_iterations: u32,
@@ -1516,6 +1655,8 @@ fn generate_hybrid_quad_dominant(
                 &cur_outer_pts,
                 &cur_hole_pts,
                 &obs,
+                internal_points_2d,
+                internal_segments_2d,
                 target_uv_size,
                 &mut out_uvs_2d,
                 &mut quads,
@@ -1553,6 +1694,8 @@ fn generate_hybrid_quad_dominant(
                 &next_outer_pts,
                 &cur_hole_pts,
                 &obs,
+                internal_points_2d,
+                internal_segments_2d,
                 target_uv_size,
                 &mut out_uvs_2d,
                 &mut quads,
@@ -1590,6 +1733,7 @@ fn generate_hybrid_quad_dominant(
     let span = (max_u - min_u).max(max_v - min_v).max(1e-6);
     let step = target_uv_size.max(span / 128.0).max(1e-5);
     let min_clear = 0.42 * step;
+    let min_clear_sq = min_clear * min_clear;
 
     let mut interior_grid_pts = Vec::new();
     let span_u = (max_u as f64 - min_u as f64).max(0.0);
@@ -1608,14 +1752,33 @@ fn generate_hybrid_quad_dominant(
                 break;
             }
             let p = [x, y];
-            if is_point_strictly_inside_polygon_with_holes(
+            if !is_point_strictly_inside_polygon_with_holes(
                 p,
                 &cur_outer_pts,
                 &cur_hole_pts,
                 min_clear,
             ) {
-                interior_grid_pts.push(p);
+                continue;
             }
+            let near_int_pt = internal_points_2d.iter().any(|&ip| {
+                let dx = p[0] - ip[0];
+                let dy = p[1] - ip[1];
+                dx * dx + dy * dy < min_clear_sq
+            });
+            if near_int_pt {
+                continue;
+            }
+            let near_int_seg = internal_segments_2d.iter().any(|&[sa, sb]| {
+                point_to_segment_dist_sq(
+                    p,
+                    internal_points_2d[sa as usize],
+                    internal_points_2d[sb as usize],
+                ) < min_clear_sq
+            });
+            if near_int_seg {
+                continue;
+            }
+            interior_grid_pts.push(p);
         }
     }
 
@@ -1660,6 +1823,68 @@ fn generate_hybrid_quad_dominant(
         insert_boundary_loop(&mut cdt, &mut handle_to_out_idx, hp, hi)?;
     }
 
+    // 3a. 内部拘束点および内部拘束線分の注入（境界内・境界上のみ）
+    let mut internal_vertex_indices = vec![u32::MAX; internal_points_2d.len()];
+    let mut internal_handles: Vec<Option<FixedVertexHandle>> = vec![None; internal_points_2d.len()];
+    let mut fixed_internal_verts: HashSet<u32> = HashSet::new();
+    let mut protected_edges: HashSet<(u32, u32)> = HashSet::new();
+
+    let is_inside_or_on_cur_domain = |p: [f32; 2]| -> bool {
+        if is_point_in_polygon_with_holes(p, &cur_outer_pts, &cur_hole_pts) {
+            return true;
+        }
+        let eps_sq = 1e-8_f32;
+        for i in 0..cur_outer_pts.len() {
+            let j = (i + 1) % cur_outer_pts.len();
+            if point_to_segment_dist_sq(p, cur_outer_pts[i], cur_outer_pts[j]) <= eps_sq {
+                return true;
+            }
+        }
+        for hole in &cur_hole_pts {
+            for i in 0..hole.len() {
+                let j = (i + 1) % hole.len();
+                if point_to_segment_dist_sq(p, hole[i], hole[j]) <= eps_sq {
+                    return true;
+                }
+            }
+        }
+        false
+    };
+
+    for (pi, &p) in internal_points_2d.iter().enumerate() {
+        if !is_inside_or_on_cur_domain(p) {
+            continue;
+        }
+        if let Ok(h) = cdt.insert(Point2::new(p[0] as f64, p[1] as f64)) {
+            let out_idx = *handle_to_out_idx.entry(h).or_insert_with(|| {
+                let idx = out_uvs_2d.len() as u32;
+                out_uvs_2d.push(p);
+                idx
+            });
+            internal_vertex_indices[pi] = out_idx;
+            internal_handles[pi] = Some(h);
+            fixed_internal_verts.insert(out_idx);
+        }
+    }
+
+    for &[sa, sb] in internal_segments_2d {
+        let (Some(ha), Some(hb)) = (internal_handles[sa as usize], internal_handles[sb as usize]) else {
+            continue;
+        };
+        if ha == hb {
+            continue;
+        }
+        let ia = internal_vertex_indices[sa as usize];
+        let ib = internal_vertex_indices[sb as usize];
+        if ia == u32::MAX || ib == u32::MAX || ia == ib {
+            continue;
+        }
+        if cdt.can_add_constraint(ha, hb) {
+            cdt.add_constraint(ha, hb);
+            protected_edges.insert(if ia < ib { (ia, ib) } else { (ib, ia) });
+        }
+    }
+
     for p in interior_grid_pts {
         if let Ok(h) = cdt.insert(Point2::new(p[0] as f64, p[1] as f64)) {
             handle_to_out_idx.entry(h).or_insert_with(|| {
@@ -1702,17 +1927,22 @@ fn generate_hybrid_quad_dominant(
         }
     }
 
-    // 5. 最適三角形ペアリングによる Quad 化
-    let (paired_quads, rem_tris) = pair_cdt_triangles_to_quads(&out_uvs_2d, &cdt_tris);
+    // 5. 最適三角形ペアリングによる Quad 化（保護された内部拘束辺を跨がない）
+    let (paired_quads, rem_tris) = pair_cdt_triangles_to_quads(&out_uvs_2d, &cdt_tris, &protected_edges);
     quads.extend(paired_quads);
 
     let mut all_tris = belt_triangles;
     all_tris.extend(rem_tris);
 
-    // 6. 制約付きラプラシアン平滑化（外周・穴境界は完全固定）
+    // 6. 制約付きラプラシアン平滑化（外周・穴境界および内部拘束頂点を完全固定）
     let mut fixed = vec![false; out_uvs_2d.len()];
     for f in fixed.iter_mut().take(n_fixed_boundary) {
         *f = true;
+    }
+    for vi in fixed_internal_verts {
+        if (vi as usize) < fixed.len() {
+            fixed[vi as usize] = true;
+        }
     }
     smooth_interior_vertices_guarded(
         &mut out_uvs_2d,
@@ -1733,6 +1963,7 @@ fn generate_hybrid_quad_dominant(
         quads,
         triangles: all_tris,
         boundary_vertex_indices,
+        internal_vertex_indices,
     })
 }
 
@@ -2048,6 +2279,217 @@ mod tests {
         assert!(
             (total_face_area - expected_area).abs() <= expected_area * 0.01,
             "ベルト棄却後の総面積が入力と一致せず二重面が生成された可能性: total={total_face_area}, expected={expected_area}"
+        );
+    }
+
+    #[test]
+    fn test_internal_constraints_preserved_and_fixed_during_smoothing() {
+        let (pos, uv, tris) = make_rect_sim_mesh(1.0, 1.0, 10, 10);
+        let mut bnd = Vec::new();
+        for k in 0..10 {
+            bnd.push([k as f32 / 10.0, 0.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0, k as f32 / 10.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0 - k as f32 / 10.0, 1.0]);
+        }
+        for k in 0..10 {
+            bnd.push([0.0, 1.0 - k as f32 / 10.0]);
+        }
+
+        // 身頃中央を通るU字型内部線分列
+        let int_pts = vec![
+            [0.35, 0.70],
+            [0.35, 0.55],
+            [0.35, 0.40],
+            [0.50, 0.40],
+            [0.65, 0.40],
+            [0.65, 0.55],
+            [0.65, 0.70],
+        ];
+        let int_segs = vec![[0, 1], [1, 2], [2, 3], [3, 4], [4, 5], [5, 6]];
+
+        let out = remesh_cloth_to_quad_3d_with_internals_core(
+            &pos,
+            &uv,
+            &tris,
+            &bnd,
+            &[],
+            &int_pts,
+            &int_segs,
+            QuadRemeshOptions {
+                target_quad_size: 0.1,
+                boundary_belt_loops: 1,
+                smoothing_iterations: 10,
+                keep_structured_when_possible: true,
+                target_size_in_3d: false,
+            },
+        )
+        .unwrap();
+
+        assert_eq!(out.internal_vertex_indices.len(), int_pts.len());
+        for (pi, &vi) in out.internal_vertex_indices.iter().enumerate() {
+            assert_ne!(vi, u32::MAX, "内部頂点 {pi} が未配置です");
+            let uv_out = out.uvs_2d[vi as usize];
+            let d = (uv_out[0] - int_pts[pi][0]).hypot(uv_out[1] - int_pts[pi][1]);
+            assert!(d < 1e-5, "平滑化等で内部頂点 {pi} の UV が移動しました: d={d}");
+        }
+
+        // 出力メッシュの辺集合にすべての内部拘束辺が存在すること
+        let mut edge_set = HashSet::new();
+        for q in &out.quads {
+            for k in 0..4 {
+                let a = q[k];
+                let b = q[(k + 1) % 4];
+                edge_set.insert((a.min(b), a.max(b)));
+            }
+        }
+        for t in &out.triangles {
+            for k in 0..3 {
+                let a = t[k];
+                let b = t[(k + 1) % 3];
+                edge_set.insert((a.min(b), a.max(b)));
+            }
+        }
+        for &[sa, sb] in &int_segs {
+            let va = out.internal_vertex_indices[sa as usize];
+            let vb = out.internal_vertex_indices[sb as usize];
+            assert!(
+                edge_set.contains(&(va.min(vb), va.max(vb))),
+                "内部拘束辺 ({va}, {vb}) がメッシュから消失しました"
+            );
+        }
+    }
+
+    #[test]
+    fn test_internal_constraints_near_boundary_belt_safe() {
+        let (pos, uv, tris) = make_rect_sim_mesh(1.0, 1.0, 10, 10);
+        let mut bnd = Vec::new();
+        for k in 0..10 {
+            bnd.push([k as f32 / 10.0, 0.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0, k as f32 / 10.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0 - k as f32 / 10.0, 1.0]);
+        }
+        for k in 0..10 {
+            bnd.push([0.0, 1.0 - k as f32 / 10.0]);
+        }
+        // 下辺から 0.04 (target_quad_size=0.1 の半分未満) に迫る内部線
+        let int_pts = vec![[0.2, 0.04], [0.5, 0.04], [0.8, 0.04]];
+        let int_segs = vec![[0, 1], [1, 2]];
+
+        let out = remesh_cloth_to_quad_3d_with_internals_core(
+            &pos,
+            &uv,
+            &tris,
+            &bnd,
+            &[],
+            &int_pts,
+            &int_segs,
+            QuadRemeshOptions {
+                target_quad_size: 0.1,
+                boundary_belt_loops: 1,
+                smoothing_iterations: 8,
+                keep_structured_when_possible: true,
+                target_size_in_3d: false,
+            },
+        )
+        .unwrap();
+
+        let mut total_area = 0.0_f32;
+        for q in &out.quads {
+            total_area += triangle_signed_area_2d(
+                out.uvs_2d[q[0] as usize],
+                out.uvs_2d[q[1] as usize],
+                out.uvs_2d[q[2] as usize],
+            ) + triangle_signed_area_2d(
+                out.uvs_2d[q[0] as usize],
+                out.uvs_2d[q[2] as usize],
+                out.uvs_2d[q[3] as usize],
+            );
+        }
+        for t in &out.triangles {
+            total_area += triangle_signed_area_2d(
+                out.uvs_2d[t[0] as usize],
+                out.uvs_2d[t[1] as usize],
+                out.uvs_2d[t[2] as usize],
+            );
+        }
+        assert!((total_area - 1.0).abs() < 0.01, "面積不整合: total_area={total_area}");
+    }
+
+    #[test]
+    fn test_crossing_internal_segments_no_panic() {
+        let (pos, uv, tris) = make_rect_sim_mesh(1.0, 1.0, 8, 8);
+        let bnd = vec![[0.0, 0.0], [1.0, 0.0], [1.0, 1.0], [0.0, 1.0]];
+        let int_pts = vec![[0.2, 0.2], [0.8, 0.8], [0.2, 0.8], [0.8, 0.2]];
+        let int_segs = vec![[0, 1], [2, 3]];
+
+        let out = remesh_cloth_to_quad_3d_with_internals_core(
+            &pos,
+            &uv,
+            &tris,
+            &bnd,
+            &[],
+            &int_pts,
+            &int_segs,
+            QuadRemeshOptions {
+                target_quad_size: 0.15,
+                boundary_belt_loops: 1,
+                smoothing_iterations: 5,
+                keep_structured_when_possible: false,
+                target_size_in_3d: false,
+            },
+        )
+        .unwrap();
+        assert!(!out.quads.is_empty() || !out.triangles.is_empty());
+    }
+
+    #[test]
+    fn test_internal_point_on_belt_radial_edge_preserved() {
+        let (pos, uv, tris) = make_rect_sim_mesh(1.0, 1.0, 10, 10);
+        let mut bnd = Vec::new();
+        for k in 0..10 {
+            bnd.push([k as f32 / 10.0, 0.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0, k as f32 / 10.0]);
+        }
+        for k in 0..10 {
+            bnd.push([1.0 - k as f32 / 10.0, 1.0]);
+        }
+        for k in 0..10 {
+            bnd.push([0.0, 1.0 - k as f32 / 10.0]);
+        }
+        // x=0.5 放射ベルト辺上に一致する内部点（ベルト厚み 0.1 の中間 y=0.05）
+        let int_pts = vec![[0.5, 0.05]];
+        let out = remesh_cloth_to_quad_3d_with_internals_core(
+            &pos,
+            &uv,
+            &tris,
+            &bnd,
+            &[],
+            &int_pts,
+            &[],
+            QuadRemeshOptions {
+                target_quad_size: 0.1,
+                boundary_belt_loops: 1,
+                smoothing_iterations: 5,
+                keep_structured_when_possible: false,
+                target_size_in_3d: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.internal_vertex_indices.len(), 1);
+        assert_ne!(
+            out.internal_vertex_indices[0],
+            u32::MAX,
+            "ベルト放射辺上の内部点が未配置となりました"
         );
     }
 }

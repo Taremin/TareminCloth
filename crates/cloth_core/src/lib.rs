@@ -26,8 +26,8 @@ pub mod quad_remesh;
 pub use geometry_2d::{polygon_signed_area_2d, triangle_signed_area_2d};
 pub use pattern_remesh::remesh_pattern_2d_core;
 pub use quad_remesh::{
-    remesh_cloth_to_quad_3d_core, remesh_cloth_to_quad_3d_ext_core, QuadRemeshOptions,
-    QuadRemeshOutput,
+    remesh_cloth_to_quad_3d_core, remesh_cloth_to_quad_3d_ext_core,
+    remesh_cloth_to_quad_3d_with_internals_core, QuadRemeshOptions, QuadRemeshOutput,
 };
 
 pub use context::{GpuBufferLimits, GpuContext, GpuContextError, GpuDeviceInfo};

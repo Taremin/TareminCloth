@@ -283,9 +283,10 @@ def clear_simulator_for_object(obj_name, *, clear_timeline=True):
     _simulator_topology_signatures.pop(obj_name, None)
     had_sim = entry is not None
     if had_sim:
-        from .collider import clear_collider_motion_cache
+        from .collider import clear_collider_cache_for_sim, clear_collider_motion_cache
         sim = entry[0] if isinstance(entry, tuple) else entry
         clear_collider_motion_cache(sim=sim)
+        clear_collider_cache_for_sim(sim)
     _prev_elastic_scales.pop(obj_name, None)
     _prev_elastic_multipliers.pop(obj_name, None)
     _elastic_wait_released.pop(obj_name, None)

@@ -35,7 +35,11 @@ class PreparedQuadIsland:
     dominant_piece_index: int = -1
     dominant_cloth_layer: int = 0
     dominant_material_index: int = 0
+    dominant_use_smooth: bool = False
     orig_pin_weights: Optional[np.ndarray] = None  # (M,) float32
+    internal_points_2d: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.float32))
+    internal_segments_2d: np.ndarray = field(default_factory=lambda: np.zeros((0, 2), dtype=np.uint32))
+    internal_orig_vi: list[int] = field(default_factory=list)
 
 
 @dataclass
@@ -69,6 +73,36 @@ class MergedQuadMeshResult:
     vertex_pin_weights: np.ndarray = field(default_factory=lambda: np.zeros(0, dtype=np.float32))
     vertex_piece_indices: list[set[int]] = field(default_factory=list)
     vertex_island_ids: list[set[int]] = field(default_factory=list)
+    orig_to_compact_bnd: dict[int, int] = field(default_factory=dict)
+
+
+@dataclass
+class ElasticGroupTransferSpec:
+    """リメッシュ前後で引き継ぐ伸縮バンドメタデータおよび元エッジUV・長さ情報"""
+
+    name: str
+    scale: float
+    stiffness_multiplier: float
+    shrink_rate: float
+    wait_sewing_closure: float
+    pattern_source_id: str
+    enabled: bool
+    color: tuple[float, float, float, float]
+    orig_edge_pairs: list[tuple[int, int]]
+    orig_edge_uvs: list[Optional[tuple[int, np.ndarray, np.ndarray]]]  # (island_id, uv_a, uv_b) or None
+    orig_curr_total_len: float
+    orig_rest_total_len: Optional[float] = None
+
+
+@dataclass
+class RemappedElasticGroupResult:
+    """Quadメッシュへ再マッピングされた伸縮バンド定義"""
+
+    spec: ElasticGroupTransferSpec
+    edge_indices: list[int]
+    effective_scale: float
+    was_scale_adjusted: bool = False
+    used_fallback_without_rest: bool = False
 
 
 def _polygon_signed_area_2d(pts: np.ndarray) -> float:
@@ -294,6 +328,98 @@ def _ensure_min_4_boundary_points(
     return new_uvs, new_orig
 
 
+def simplify_released_waypoint_seams(
+    simple_sewing_edges: list[tuple[int, int]],
+    waypoint_seams: list[WaypointSeam],
+    *,
+    positions_3d: np.ndarray,
+    runtime_states: Optional[list[tuple[frozenset[int], frozenset[int], bool, set[int]]]] = None,
+    merge_dist: float = 0.015,
+    is_deformed: bool = False,
+) -> tuple[list[tuple[int, int]], list[WaypointSeam]]:
+    """解放済み BONE_WRAP ウェイポイントを直接端ペアへ簡約する（部分解放・無向キー・幾何フォールバック対応）"""
+    simple_out: list[tuple[int, int]] = list(simple_sewing_edges)
+    seen_pairs: set[tuple[int, int]] = {
+        (min(int(a), int(b)), max(int(a), int(b))) for a, b in simple_out if int(a) != int(b)
+    }
+    wp_out: list[WaypointSeam] = []
+
+    def _add_direct(va: int, vb: int) -> None:
+        if va == vb:
+            return
+        key = (min(va, vb), max(va, vb))
+        if key not in seen_pairs:
+            seen_pairs.add(key)
+            simple_out.append((va, vb))
+
+    for ws in waypoint_seams:
+        va = int(ws.vert_a)
+        vb = int(ws.vert_b)
+        wp_indices = [int(x) for x in ws.waypoint_indices]
+        if not wp_indices:
+            _add_direct(va, vb)
+            continue
+
+        matched_state = None
+        if runtime_states:
+            wp_key = frozenset(wp_indices)
+            ep_key = frozenset((va, vb))
+            for st_ep, st_wp, st_closed, st_rel in runtime_states:
+                if st_wp == wp_key:
+                    matched_state = (st_closed, st_rel)
+                    break
+            if matched_state is None:
+                for st_ep, st_wp, st_closed, st_rel in runtime_states:
+                    if st_ep == ep_key:
+                        matched_state = (st_closed, st_rel)
+                        break
+
+        if matched_state is not None:
+            is_closed, released_set = matched_state
+            if is_closed:
+                _add_direct(va, vb)
+                continue
+            kept_indices = [idx for idx in wp_indices if idx not in released_set]
+            if not kept_indices:
+                _add_direct(va, vb)
+                continue
+            if len(kept_indices) == len(wp_indices):
+                wp_out.append(ws)
+            else:
+                kept_coords = np.asarray(positions_3d[kept_indices], dtype=np.float32)
+                wp_out.append(
+                    WaypointSeam(
+                        vert_a=va,
+                        vert_b=vb,
+                        waypoint_indices=kept_indices,
+                        waypoint_coords=kept_coords,
+                    )
+                )
+            continue
+
+        # ランタイム状態が無い場合の座標系非依存・幾何フォールバック
+        pa = np.asarray(positions_3d[va], dtype=np.float32)
+        pb = np.asarray(positions_3d[vb], dtype=np.float32)
+        dist_ab = float(np.linalg.norm(pb - pa))
+        if dist_ab <= float(merge_dist):
+            _add_direct(va, vb)
+            continue
+
+        if is_deformed and len(ws.waypoint_coords) > 0:
+            wp_pts = [np.asarray(c, dtype=np.float32) for c in ws.waypoint_coords]
+            chain = [pa, *wp_pts, pb]
+            path_len = sum(float(np.linalg.norm(chain[k + 1] - chain[k])) for k in range(len(chain) - 1))
+            mid = 0.5 * (pa + pb)
+            max_wp_dist = max(float(np.linalg.norm(c - mid)) for c in wp_pts)
+            if path_len > max(dist_ab * 2.5, 0.08) or max_wp_dist > max(dist_ab * 1.5, 0.08):
+                _add_direct(va, vb)
+                continue
+
+        wp_out.append(ws)
+
+    return simple_out, wp_out
+
+
 def prepare_quad_remesh_islands(
     positions_3d: np.ndarray,
     triangles: np.ndarray,
@@ -302,9 +428,13 @@ def prepare_quad_remesh_islands(
     loose_edges: Optional[list[tuple[int, int]]] = None,
     triangle_piece_ids: Optional[np.ndarray] = None,
     triangle_material_indices: Optional[np.ndarray] = None,
+    triangle_use_smooth: Optional[np.ndarray] = None,
     vertex_cloth_layers: Optional[np.ndarray] = None,
     vertex_pin_weights: Optional[np.ndarray] = None,
     uv_quantize_tol: float = 1e-5,
+    waypoint_runtime_states: Optional[list[tuple[frozenset[int], frozenset[int], bool, set[int]]]] = None,
+    waypoint_merge_dist: float = 0.015,
+    is_deformed: bool = False,
 ) -> PreparedQuadScene:
     """三角化済みメッシュと面コーナー UV から UV-split・アイランド分割・境界抽出を行う。
 
@@ -315,6 +445,7 @@ def prepare_quad_remesh_islands(
         loose_edges: 縫合線・ウェイポイントを構成する孤立エッジ配列
         triangle_piece_ids: (F,) 各三角形の pattern_piece_index
         triangle_material_indices: (F,) 各三角形の material_index
+        triangle_use_smooth: (F,) 各三角形のスムーズシェーディング設定
         vertex_cloth_layers: (N,) 各元頂点の cloth_layer
         vertex_pin_weights: (N,) 各元頂点のピンウェイト
         uv_quantize_tol: UVシーム同一判定の丸め許容幅
@@ -426,6 +557,11 @@ def prepare_quad_remesh_islands(
             mats = [int(triangle_material_indices[fi]) for fi in comp_tris]
             dom_mat = max(set(mats), key=mats.count)
 
+        dom_smooth = False
+        if triangle_use_smooth is not None and len(comp_tris) > 0:
+            smooth_votes = sum(1 for fi in comp_tris if bool(triangle_use_smooth[fi]))
+            dom_smooth = bool(smooth_votes * 2 >= len(comp_tris))
+
         dom_layer = 0
         if uv_layer_list:
             layers = [uv_layer_list[gv] for gv in global_uv_vis]
@@ -452,6 +588,7 @@ def prepare_quad_remesh_islands(
                 dominant_piece_index=dom_piece if dom_piece >= 0 else island_id,
                 dominant_cloth_layer=dom_layer,
                 dominant_material_index=dom_mat,
+                dominant_use_smooth=dom_smooth,
                 orig_pin_weights=local_pins,
             )
         )
@@ -465,6 +602,64 @@ def prepare_quad_remesh_islands(
             faces_2d=tris,
             positions=pos_3d,
         )
+        if wp_seams and (waypoint_runtime_states is not None or is_deformed):
+            simple_sew, wp_seams = simplify_released_waypoint_seams(
+                simple_sew,
+                wp_seams,
+                positions_3d=pos_3d,
+                runtime_states=waypoint_runtime_states,
+                merge_dist=waypoint_merge_dist,
+                is_deformed=is_deformed,
+            )
+
+    # 4. 面内部の縫合端点・内部拘束線分を各アイランドへ抽出（QR-02 案C）
+    sew_endpoints: set[int] = set()
+    for a, b in simple_sew:
+        sew_endpoints.add(int(a))
+        sew_endpoints.add(int(b))
+    for ws in wp_seams:
+        sew_endpoints.add(int(ws.vert_a))
+        sew_endpoints.add(int(ws.vert_b))
+
+    if sew_endpoints:
+        for island in islands:
+            bnd_orig_set: set[int] = {int(v) for v in island.outer_orig_vi if int(v) >= 0}
+            for hole_orig in island.hole_orig_vis:
+                for v in hole_orig:
+                    if int(v) >= 0:
+                        bnd_orig_set.add(int(v))
+
+            int_local_vis: list[int] = []
+            int_orig_vi: list[int] = []
+            seen_orig_in_island: set[int] = set()
+            for lv, orig_vi_raw in enumerate(island.local_to_orig_vi):
+                orig_vi = int(orig_vi_raw)
+                if orig_vi in sew_endpoints and orig_vi not in bnd_orig_set and orig_vi not in seen_orig_in_island:
+                    seen_orig_in_island.add(orig_vi)
+                    int_local_vis.append(lv)
+                    int_orig_vi.append(orig_vi)
+
+            if not int_local_vis:
+                continue
+
+            local_to_int_idx = {lv: idx for idx, lv in enumerate(int_local_vis)}
+            seg_set: set[tuple[int, int]] = set()
+            for tri in island.triangles:
+                t0, t1, t2 = int(tri[0]), int(tri[1]), int(tri[2])
+                for u, v in ((t0, t1), (t1, t2), (t2, t0)):
+                    iu = local_to_int_idx.get(u)
+                    iv = local_to_int_idx.get(v)
+                    if iu is not None and iv is not None and iu != iv:
+                        seg_set.add((min(iu, iv), max(iu, iv)))
+
+            island.internal_orig_vi = int_orig_vi
+            island.internal_points_2d = np.ascontiguousarray(
+                island.uvs_2d[np.array(int_local_vis, dtype=np.int64)], dtype=np.float32
+            )
+            if seg_set:
+                island.internal_segments_2d = np.array(sorted(seg_set), dtype=np.uint32)
+            else:
+                island.internal_segments_2d = np.zeros((0, 2), dtype=np.uint32)
 
     return PreparedQuadScene(
         islands=islands,
@@ -634,6 +829,7 @@ def merge_island_outputs(
 
     # orig_vi -> list[(island_id, global_vert_idx)]
     orig_to_global_bnd: dict[int, list[tuple[int, int]]] = defaultdict(list)
+    orig_to_global_interior: dict[int, list[tuple[int, int]]] = defaultdict(list)
 
     v_offset = 0
     for island, out in zip(scene.islands, island_outputs):
@@ -642,6 +838,7 @@ def merge_island_outputs(
         quads = np.asarray(out["quads"], dtype=np.uint32)
         tris = np.asarray(out["triangles"], dtype=np.uint32)
         bnd_indices = np.asarray(out["boundary_vertex_indices"], dtype=np.int64)
+        int_indices_raw = out.get("internal_vertex_indices")
 
         n_v = len(pos)
         pos_chunks.append(pos)
@@ -677,6 +874,24 @@ def merge_island_outputs(
                     best_lv = int(np.argmin(d2))
                     if float(d2[best_lv]) < 1e-8:
                         orig_to_global_bnd[orig_vi].append((island.island_id, v_offset + best_lv))
+
+        # 面内部の縫合頂点対応を記録（Rust 出力の internal_vertex_indices 優先、不在時は UV 最近傍フォールバック）
+        if island.internal_orig_vi:
+            has_rust_int = int_indices_raw is not None and len(int_indices_raw) == len(island.internal_orig_vi)
+            for k, orig_vi in enumerate(island.internal_orig_vi):
+                resolved_lv: Optional[int] = None
+                if has_rust_int:
+                    cand = int(int_indices_raw[k])
+                    if 0 <= cand < n_v:
+                        resolved_lv = cand
+                if resolved_lv is None and k < len(island.internal_points_2d) and n_v > 0:
+                    i_uv = island.internal_points_2d[k]
+                    d2 = (uvs[:, 0] - i_uv[0]) ** 2 + (uvs[:, 1] - i_uv[1]) ** 2
+                    best_lv = int(np.argmin(d2))
+                    if float(d2[best_lv]) < 1e-6:
+                        resolved_lv = best_lv
+                if resolved_lv is not None:
+                    orig_to_global_interior[orig_vi].append((island.island_id, v_offset + resolved_lv))
 
         if len(quads) > 0:
             q_global = quads + np.uint32(v_offset)
@@ -863,12 +1078,70 @@ def merge_island_outputs(
         t_pieces = t_pieces[keep_mask]
         t_layers = t_layers[keep_mask]
 
+    # 頂点統合後に同一頂点集合を持つ重複面を処理:
+    # - 表裏逆向きペアを含み非多様体エッジに関与する面群（例: ダーツ先端スリバーペア）は全除外
+    # - 同一向きの重複または非多様体に関与しない重複は先頭1枚を保持
+    from collections import Counter
+
+    edge_face_counts: Counter[tuple[int, int]] = Counter()
+    for poly_arr in (merged_quads, merged_tris):
+        for f in poly_arr:
+            m_f = len(f)
+            for k in range(m_f):
+                va, vb = int(f[k]), int(f[(k + 1) % m_f])
+                edge_face_counts[(va, vb) if va < vb else (vb, va)] += 1
+
+    def _canonical_cycle(face_verts: list[int]) -> tuple[int, ...]:
+        min_pos = min(range(len(face_verts)), key=lambda idx: face_verts[idx])
+        return tuple(face_verts[min_pos:] + face_verts[:min_pos])
+
+    def _filter_duplicate_unordered_faces(faces: np.ndarray, *arrays: np.ndarray):
+        if len(faces) == 0:
+            return (faces, *arrays)
+        groups: dict[tuple[int, ...], list[int]] = defaultdict(list)
+        for fi, f in enumerate(faces):
+            groups[tuple(sorted(int(v) for v in f))].append(fi)
+        if all(len(idxs) == 1 for idxs in groups.values()):
+            return (faces, *arrays)
+
+        keep = np.ones(len(faces), dtype=bool)
+        for idxs in groups.values():
+            if len(idxs) <= 1:
+                continue
+            canons = [_canonical_cycle([int(v) for v in faces[fi]]) for fi in idxs]
+            has_opposite_orientation = len(set(canons)) > 1
+            touches_non_manifold = any(
+                edge_face_counts[
+                    (min(int(faces[fi][k]), int(faces[fi][(k + 1) % len(faces[fi])])),
+                     max(int(faces[fi][k]), int(faces[fi][(k + 1) % len(faces[fi])])))
+                ] > 2
+                for fi in idxs
+                for k in range(len(faces[fi]))
+            )
+            if has_opposite_orientation and touches_non_manifold:
+                for fi in idxs:
+                    keep[fi] = False
+            else:
+                for fi in idxs[1:]:
+                    keep[fi] = False
+        return (faces[keep], *(arr[keep] for arr in arrays))
+
+    merged_quads, quad_uvs, q_islands, q_mats, q_pieces, q_layers = _filter_duplicate_unordered_faces(
+        merged_quads, quad_uvs, q_islands, q_mats, q_pieces, q_layers
+    )
+    merged_tris, tri_uvs, t_islands, t_mats, t_pieces, t_layers = _filter_duplicate_unordered_faces(
+        merged_tris, tri_uvs, t_islands, t_mats, t_pieces, t_layers
+    )
+
+    def _resolve_entries(orig_vi: int) -> Optional[list[tuple[int, int]]]:
+        return orig_to_global_bnd.get(orig_vi) or orig_to_global_interior.get(orig_vi)
+
     if mode == "KEEP_PATTERN":
-        # 2a. 単純縫合線の再構築 (同一頂点に統合されていなければ Loose Edge 生成)
+        # 2a. 単純縫合線の再構築 (境界・内部線両方を1対1で解決、同一頂点なら除外)
         seen_pairs: set[tuple[int, int]] = set()
         for orig_a, orig_b in scene.simple_sewing_edges:
-            ea = orig_to_global_bnd.get(orig_a)
-            eb = orig_to_global_bnd.get(orig_b)
+            ea = _resolve_entries(orig_a)
+            eb = _resolve_entries(orig_b)
             if not ea or not eb:
                 continue
             ga = int(remap[ea[0][1]])
@@ -899,8 +1172,8 @@ def merge_island_outputs(
 
         # 2c. BONE_WRAP 等の Waypoint 縫合パス（中間ウェイポイント新規頂点＋連鎖エッジ）を再構築
         for ws in scene.waypoint_seams:
-            ea = orig_to_global_bnd.get(int(ws.vert_a))
-            eb = orig_to_global_bnd.get(int(ws.vert_b))
+            ea = _resolve_entries(int(ws.vert_a))
+            eb = _resolve_entries(int(ws.vert_b))
             if not ea or not eb:
                 continue
             ga = int(remap[ea[0][1]])
@@ -927,6 +1200,122 @@ def merge_island_outputs(
     final_pos = np.array(compact_pos, dtype=np.float32) if compact_pos else np.zeros((0, 3), dtype=np.float32)
     final_pins = np.array(compact_pins, dtype=np.float32) if compact_pins else np.zeros(0, dtype=np.float32)
 
+    # STATIC_MERGED 時の内部線縫合（案C: 非多様体エッジを避けつつ1.0mm近傍の外向き法線オフセット密着）
+    if mode == "STATIC_MERGED" and orig_to_global_interior:
+        internal_pairs: list[tuple[int, int, int, int]] = []  # (orig_bnd_v, compact_bnd_v, body_isl_id, compact_body_v)
+        for orig_a, orig_b in scene.simple_sewing_edges:
+            a_bnd = orig_to_global_bnd.get(orig_a)
+            b_bnd = orig_to_global_bnd.get(orig_b)
+            a_int = orig_to_global_interior.get(orig_a)
+            b_int = orig_to_global_interior.get(orig_b)
+            if a_bnd and not b_bnd and b_int:
+                c_pv = int(remap[a_bnd[0][1]])
+                body_isl_id, g_bv = b_int[0]
+                c_bv = int(remap[g_bv])
+                internal_pairs.append((orig_a, c_pv, body_isl_id, c_bv))
+            elif b_bnd and not a_bnd and a_int:
+                c_pv = int(remap[b_bnd[0][1]])
+                body_isl_id, g_bv = a_int[0]
+                c_bv = int(remap[g_bv])
+                internal_pairs.append((orig_b, c_pv, body_isl_id, c_bv))
+
+        if internal_pairs:
+            # 対象となる身頃頂点の周囲面法線を合算して外向き法線の基準を構築
+            target_body_verts = {(body_isl_id, c_bv) for _, _, body_isl_id, c_bv in internal_pairs}
+            vert_norm_accum: dict[tuple[int, int], np.ndarray] = {}
+
+            def _accum_poly_norms(poly_arr: np.ndarray, isl_arr: np.ndarray) -> None:
+                for poly, isl_id_raw in zip(poly_arr, isl_arr):
+                    isl_id = int(isl_id_raw)
+                    hits = [int(v) for v in poly if (isl_id, int(v)) in target_body_verts]
+                    if not hits:
+                        continue
+                    pts = final_pos[poly]
+                    if len(pts) == 4:
+                        n = np.cross(pts[2] - pts[0], pts[3] - pts[1])
+                    else:
+                        n = np.cross(pts[1] - pts[0], pts[2] - pts[0])
+                    ln = float(np.linalg.norm(n))
+                    if ln < 1e-9:
+                        continue
+                    n_unit = n / ln
+                    for hv in hits:
+                        key = (isl_id, hv)
+                        if key in vert_norm_accum:
+                            vert_norm_accum[key] = vert_norm_accum[key] + n_unit
+                        else:
+                            vert_norm_accum[key] = n_unit.copy()
+
+            if len(merged_quads) > 0:
+                _accum_poly_norms(merged_quads, q_islands)
+            if len(merged_tris) > 0:
+                _accum_poly_norms(merged_tris, t_islands)
+
+            pocket_snap_accum: dict[int, list[np.ndarray]] = defaultdict(list)
+            for orig_pv, c_pv, body_isl_id, c_bv in internal_pairs:
+                # 既に他アイランドと外周溶接済みの角頂点（例: カンガルーポケット裾角）は引き離さない
+                if c_pv >= len(compact_islands) or len(compact_islands[c_pv]) > 1:
+                    continue
+                p_body_surf = final_pos[c_bv]
+                orig_p_pos = scene.orig_positions_3d[orig_pv]
+                raw_n = vert_norm_accum.get((body_isl_id, c_bv))
+                if raw_n is not None and float(np.linalg.norm(raw_n)) > 1e-8:
+                    n_body = raw_n / float(np.linalg.norm(raw_n))
+                else:
+                    diff = orig_p_pos - p_body_surf
+                    dn = float(np.linalg.norm(diff))
+                    n_body = (diff / dn) if dn > 1e-8 else np.array([0.0, 0.0, 1.0], dtype=np.float32)
+
+                if float(np.dot(n_body, orig_p_pos - p_body_surf)) < 0.0:
+                    n_body = -n_body
+
+                orig_normal_gap = float(np.dot(orig_p_pos - p_body_surf, n_body))
+                offset_m = min(max(orig_normal_gap, 0.0005), 0.0015) if orig_normal_gap > 1e-5 else 0.001
+                pocket_snap_accum[c_pv].append((p_body_surf + float(offset_m) * n_body).astype(np.float32))
+
+            for c_pv, target_list in pocket_snap_accum.items():
+                final_pos[c_pv] = np.mean(target_list, axis=0).astype(np.float32)
+
+    orig_to_compact_bnd = {
+        orig_vi: int(remap[entries[0][1]])
+        for orig_vi, entries in orig_to_global_bnd.items()
+        if entries
+    }
+
+    # 重複面除外などで孤立した未参照頂点が生じた場合のみ再コンパクション
+    n_final = len(final_pos)
+    if n_final > 0:
+        used_mask = np.zeros(n_final, dtype=bool)
+        if len(merged_quads) > 0:
+            used_mask[merged_quads.ravel()] = True
+        if len(merged_tris) > 0:
+            used_mask[merged_tris.ravel()] = True
+        for ea, eb in loose_edges_out:
+            used_mask[int(ea)] = True
+            used_mask[int(eb)] = True
+        if not bool(np.all(used_mask)):
+            new_idx_map = np.full(n_final, -1, dtype=np.int32)
+            kept_old = np.nonzero(used_mask)[0]
+            new_idx_map[kept_old] = np.arange(len(kept_old), dtype=np.int32)
+            final_pos = final_pos[used_mask]
+            final_pins = final_pins[used_mask]
+            compact_pieces = [compact_pieces[int(i)] for i in kept_old]
+            compact_islands = [compact_islands[int(i)] for i in kept_old]
+            if len(merged_quads) > 0:
+                merged_quads = new_idx_map[merged_quads].astype(np.uint32)
+            if len(merged_tris) > 0:
+                merged_tris = new_idx_map[merged_tris].astype(np.uint32)
+            if loose_edges_out:
+                loose_edges_out = [
+                    (int(new_idx_map[int(ea)]), int(new_idx_map[int(eb)]))
+                    for ea, eb in loose_edges_out
+                ]
+            orig_to_compact_bnd = {
+                orig_vi: int(new_idx_map[int(c_vi)])
+                for orig_vi, c_vi in orig_to_compact_bnd.items()
+                if 0 <= int(c_vi) < n_final and int(new_idx_map[int(c_vi)]) >= 0
+            }
+
     return MergedQuadMeshResult(
         positions_3d=final_pos,
         quads=merged_quads,
@@ -945,4 +1334,142 @@ def merge_island_outputs(
         vertex_pin_weights=final_pins,
         vertex_piece_indices=compact_pieces,
         vertex_island_ids=compact_islands,
+        orig_to_compact_bnd=orig_to_compact_bnd,
     )
+
+
+def compute_residual_elastic_scale(
+    orig_scale: float,
+    *,
+    rest_total_len: Optional[float],
+    curr_total_len: float,
+    is_deformed: bool,
+) -> tuple[float, bool, bool]:
+    """シミュレーション済みメッシュでの二重収縮を防ぐため残余スケールを算出する.
+
+    Returns:
+        (effective_scale, was_adjusted, used_fallback_without_rest)
+    """
+    orig_s = float(orig_scale)
+    if not is_deformed:
+        return orig_s, False, False
+
+    if rest_total_len is None or float(rest_total_len) <= 1e-6 or float(curr_total_len) <= 1e-6:
+        # レスト長が欠損した変形済みメッシュでは安全側（1.0へ正規化）で二重収縮を防ぐ
+        adjusted = abs(orig_s - 1.0) > 1e-4
+        return 1.0, adjusted, adjusted
+
+    target_len = float(rest_total_len) * orig_s
+    raw_scale = target_len / float(curr_total_len)
+    if orig_s < 1.0:
+        eff = max(0.05, min(1.0, raw_scale))
+    else:
+        eff = max(0.05, min(5.0, raw_scale))
+    was_adjusted = abs(eff - orig_s) > 1e-4
+    return float(eff), was_adjusted, False
+
+
+def remap_elastic_groups_to_quad_mesh(
+    merged: MergedQuadMeshResult,
+    *,
+    specs: list[ElasticGroupTransferSpec],
+    mesh_edge_pairs: dict[tuple[int, int], int],
+    is_deformed: bool,
+) -> list[RemappedElasticGroupResult]:
+    """元メッシュの伸縮バンド定義を2段階（境界厳密写像＋同一アイランド内UV照合）でQuadメッシュへ再マッピングする."""
+    if not specs:
+        return []
+
+    # 新メッシュの面エッジごとの (island_id, uv_mid, uv_dir, mesh_edge_idx) を前計算
+    island_edge_records: dict[int, list[tuple[int, np.ndarray, np.ndarray]]] = defaultdict(list)
+    seen_island_edges: set[tuple[int, int]] = set()
+
+    def _collect_face_edges(polys: np.ndarray, *, corner_uvs: np.ndarray, isl_ids: np.ndarray) -> None:
+        for poly, f_uvs, isl_raw in zip(polys, corner_uvs, isl_ids):
+            isl_id = int(isl_raw)
+            m = len(poly)
+            for k in range(m):
+                va = int(poly[k])
+                vb = int(poly[(k + 1) % m])
+                pair = (min(va, vb), max(va, vb))
+                e_idx = mesh_edge_pairs.get(pair)
+                if e_idx is None or (isl_id, e_idx) in seen_island_edges:
+                    continue
+                seen_island_edges.add((isl_id, e_idx))
+                uva = np.asarray(f_uvs[k], dtype=np.float32)
+                uvb = np.asarray(f_uvs[(k + 1) % m], dtype=np.float32)
+                d = uvb - uva
+                ln = float(np.linalg.norm(d))
+                if ln < 1e-8:
+                    continue
+                island_edge_records[isl_id].append((e_idx, 0.5 * (uva + uvb), d / ln))
+
+    if len(merged.quads) > 0:
+        _collect_face_edges(merged.quads, corner_uvs=merged.quad_corner_uvs, isl_ids=merged.quad_island_ids)
+    if len(merged.triangles) > 0:
+        _collect_face_edges(merged.triangles, corner_uvs=merged.tri_corner_uvs, isl_ids=merged.tri_island_ids)
+
+    orig_bnd = merged.orig_to_compact_bnd
+    results: list[RemappedElasticGroupResult] = []
+    for spec in specs:
+        mapped_edges: set[int] = set()
+        unresolved_uv_idx: list[int] = []
+
+        # 第1段階: 境界エッジの 1対1 厳密写像
+        for idx, (orig_u, orig_v) in enumerate(spec.orig_edge_pairs):
+            gu = orig_bnd.get(int(orig_u))
+            gv = orig_bnd.get(int(orig_v))
+            if gu is not None and gv is not None and gu != gv:
+                e_idx = mesh_edge_pairs.get((min(gu, gv), max(gu, gv)))
+                if e_idx is not None:
+                    mapped_edges.add(e_idx)
+                    continue
+            if idx < len(spec.orig_edge_uvs):
+                unresolved_uv_idx.append(idx)
+
+        # 第2段階: 未解決エッジのみ同一アイランド内の UV 中点・方向一致度で照合
+        for idx in unresolved_uv_idx:
+            uv_entry = spec.orig_edge_uvs[idx]
+            if uv_entry is None:
+                continue
+            isl_id, uva, uvb = uv_entry
+            cands = island_edge_records.get(int(isl_id))
+            if not cands:
+                continue
+            d_old = uvb - uva
+            old_len = float(np.linalg.norm(d_old))
+            if old_len < 1e-8:
+                continue
+            dir_old = d_old / old_len
+            mid_old = 0.5 * (uva + uvb)
+            max_dist = max(old_len * 1.5, 1e-3)
+
+            best_edge: Optional[int] = None
+            best_dist = float("inf")
+            for cand_idx, cand_mid, cand_dir in cands:
+                if abs(float(np.dot(dir_old, cand_dir))) < 0.85:
+                    continue
+                dist = float(np.linalg.norm(cand_mid - mid_old))
+                if dist <= max_dist and dist < best_dist:
+                    best_dist = dist
+                    best_edge = cand_idx
+            if best_edge is not None:
+                mapped_edges.add(best_edge)
+
+        eff_scale, adjusted, fallback_no_rest = compute_residual_elastic_scale(
+            spec.scale,
+            rest_total_len=spec.orig_rest_total_len,
+            curr_total_len=spec.orig_curr_total_len,
+            is_deformed=is_deformed,
+        )
+        results.append(
+            RemappedElasticGroupResult(
+                spec=spec,
+                edge_indices=sorted(mapped_edges),
+                effective_scale=eff_scale,
+                was_scale_adjusted=adjusted,
+                used_fallback_without_rest=fallback_no_rest,
+            )
+        )
+
+    return results
