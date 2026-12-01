@@ -4,11 +4,12 @@
 //! 各ボーンのローカルSDF (Rg16Float) を3Dテクスチャアトラスとして並列ベイクする。
 
 use bytemuck::{Pod, Zeroable};
+use serde::{Deserialize, Serialize};
 use crate::context::GpuContext;
 
 /// シェーダー転送用ボーンベイクパラメータ（アライメント: 16バイト境界、サイズ: 64バイト）
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Pod, Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, Pod, Zeroable)]
 pub struct GpuBakeParams {
     pub local_min: [f32; 3],
     pub tri_start: u32,

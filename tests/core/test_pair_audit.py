@@ -223,7 +223,7 @@ class TestReleasePersistPredicate(unittest.TestCase):
             persist=2, require_release=True)
         out = []
         for f in range(5):
-            out.append(pred({"frame_index": f, "log_frame": {"pins": [{}] * pins[f]}}))
+            out.append(pred({"frame_index": f, "log_frame": {"checkpoint": {"pins": [{}] * pins[f]}}}))
         self.assertFalse(out[0])
         self.assertFalse(out[1])
         self.assertFalse(out[2])  # リリース直後は run=1 < persist
@@ -236,7 +236,7 @@ class TestReleasePersistPredicate(unittest.TestCase):
             lambda ctx: "hit" if ctx["frame_index"] in (2, 4) else False,
             persist=2, require_release=True)
         seq = [(0, 1), (1, 1), (2, 0), (3, 0), (4, 0)]
-        out = [pred({"frame_index": f, "log_frame": {"pins": [{}] * p}}) for f, p in seq]
+        out = [pred({"frame_index": f, "log_frame": {"checkpoint": {"pins": [{}] * p}}}) for f, p in seq]
         self.assertFalse(out[2])  # run=1
         self.assertFalse(out[3])  # base偽でリセット
         self.assertFalse(out[4])  # run=1 で未達
@@ -244,21 +244,21 @@ class TestReleasePersistPredicate(unittest.TestCase):
     def test_no_release_no_fire(self):
         pred = self.rp.build_release_persist_predicate(
             lambda ctx: "always", persist=1, require_release=True)
-        out = [pred({"frame_index": f, "log_frame": {"pins": [{}]}}) for f in range(3)]
+        out = [pred({"frame_index": f, "log_frame": {"checkpoint": {"pins": [{}]}}}) for f in range(3)]
         self.assertEqual(out, [False, False, False])
 
     def test_passthrough_without_gate(self):
         pred = self.rp.build_release_persist_predicate(
             lambda ctx: "hit" if ctx["frame_index"] == 1 else False,
             persist=1, require_release=False)
-        out = [pred({"frame_index": f, "log_frame": {"pins": []}}) for f in range(3)]
+        out = [pred({"frame_index": f, "log_frame": {"checkpoint": {"pins": []}}}) for f in range(3)]
         self.assertEqual(out, [False, "hit", False])
 
     def test_state_exposed(self):
         pred = self.rp.build_release_persist_predicate(None, persist=3, require_release=True)
         self.assertEqual(pred.state["release_frame"], None)
-        pred({"frame_index": 0, "log_frame": {"pins": [{}]}})
-        pred({"frame_index": 1, "log_frame": {"pins": []}})
+        pred({"frame_index": 0, "log_frame": {"checkpoint": {"pins": [{}]}}})
+        pred({"frame_index": 1, "log_frame": {"checkpoint": {"pins": []}}})
         self.assertEqual(pred.state["release_frame"], 1)
 
 

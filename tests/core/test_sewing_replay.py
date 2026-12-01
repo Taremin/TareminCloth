@@ -67,8 +67,8 @@ class TestSewingReplay(unittest.TestCase):
 
         # 記録内容: 現在自然長は単調減少し、shrink_speedが保存される
         frames = {f["frame_index"]: f for f in self.rp.iter_frames(lp)}
-        rests0 = frames[0]["sewing_rest_lengths"]
-        rests3 = frames[3]["sewing_rest_lengths"]
+        rests0 = frames[0]["checkpoint"]["sewing_rest_lengths"]
+        rests3 = frames[3]["checkpoint"]["sewing_rest_lengths"]
         self.assertIsInstance(rests0, list)
         self.assertEqual(len(rests0), 2)
         for a, b in zip(rests0, rests3):

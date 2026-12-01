@@ -1,3 +1,5 @@
+use serde::{Deserialize, Serialize};
+
 #[repr(C)]
 #[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct DispatchInfo {
@@ -44,7 +46,7 @@ pub struct NormalParams {
 
 /// ボーンSDFコライダーの静的設定情報
 #[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuBoneInfo {
     pub aabb_min: [f32; 4],
     pub aabb_max: [f32; 4],
@@ -55,7 +57,7 @@ pub struct GpuBoneInfo {
 
 /// 毎フレーム更新されるボーン変換行列
 #[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuBoneTransform {
     pub world_matrix: [[f32; 4]; 4],
     pub inv_world_matrix: [[f32; 4]; 4],
@@ -63,7 +65,7 @@ pub struct GpuBoneTransform {
 
 /// GPU LBS スキニング用の静止頂点データ（サイズ: 64バイト）
 #[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuSkinningVertex {
     pub pos: [f32; 3],
     pub _pad0: f32,
@@ -75,7 +77,7 @@ pub struct GpuSkinningVertex {
 
 /// 動的SDFベイク用のボーン三角形ソース（サイズ: 32バイト）
 #[repr(C)]
-#[derive(Copy, Clone, Debug, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct GpuBoneTriangleSource {
     pub i0: u32,
     pub i1: u32,
@@ -106,7 +108,7 @@ pub struct GpuAtomicAccum {
 /// `valley_window` / `crest_window` は径方向グラデーション窓 (m)。
 /// サイズ変更（96B→）は WGSL・Rust・Python・alignmentテストの同時変更になるため行わない。
 #[repr(C)]
-#[derive(Copy, Clone, Debug, PartialEq, bytemuck::Pod, bytemuck::Zeroable)]
+#[derive(Copy, Clone, Debug, PartialEq, Serialize, Deserialize, bytemuck::Pod, bytemuck::Zeroable)]
 pub struct WrinkleFieldParams {
     pub bone_origin: [f32; 4],     // xyz: origin, w: influence_radius
     pub bone_axis: [f32; 4],       // xyz: axis, w: bone_radius

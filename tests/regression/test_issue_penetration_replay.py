@@ -12,7 +12,12 @@ import unittest
 import numpy as np
 
 import taremin_cloth_core
-from taremin_cloth.replayer import ClothReplayer, get_frame
+from taremin_cloth.replayer import (
+    ClothReplayer,
+    frame_positions,
+    frame_velocities,
+    get_frame,
+)
 
 
 class TestPenetrationReplayRedGreen(unittest.TestCase):
@@ -80,8 +85,8 @@ class TestPenetrationReplayRedGreen(unittest.TestCase):
         Frame 49時点で布同士の突き抜け（面交差）が発生することを確認
         """
         f46 = get_frame(self.data_path, 46)
-        p46 = np.array(f46["positions"], dtype=np.float32).reshape(-1, 3)
-        v46 = np.array(f46["velocities"], dtype=np.float32).reshape(-1, 3)
+        p46 = frame_positions(f46)
+        v46 = frame_velocities(f46)
 
         # 初期Frame 46時点では布間交差が完全にゼロであることを確認
         init_cross = self.count_cross_sheet_intersections(p46)
@@ -130,8 +135,8 @@ class TestPenetrationReplayRedGreen(unittest.TestCase):
         超高速衝突時でもトンネリングを完全遮断し、布間交差数「0組」を達成することを確認
         """
         f46 = get_frame(self.data_path, 46)
-        p46 = np.array(f46["positions"], dtype=np.float32).reshape(-1, 3)
-        v46 = np.array(f46["velocities"], dtype=np.float32).reshape(-1, 3)
+        p46 = frame_positions(f46)
+        v46 = frame_velocities(f46)
 
         sim = self.replayer.create_simulator(p46)
         sim.set_positions_and_velocities(p46, v46)

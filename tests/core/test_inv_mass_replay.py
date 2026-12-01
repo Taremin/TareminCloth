@@ -1,8 +1,7 @@
 """
-動的 inv_masses (inv_mass_deltas) 記録・リプレイ復元および旧ログ Waypoint フォールバック検証テスト
+動的 inv_masses (SetVertexInvMasses コマンド) 記録・リプレイ復元および Waypoint 解放再現テスト
 """
 
-import gzip
 import json
 import os
 import shutil
@@ -22,7 +21,6 @@ import taremin_cloth_core
 from taremin_cloth.engine.waypoint import WaypointManager
 from taremin_cloth.replayer import (
     ClothReplayer,
-    inv_masses_at_frame,
     iter_frames,
     read_metadata,
 )
@@ -115,28 +113,34 @@ class TestInvMassReplay(unittest.TestCase):
         sim.save_debug_recording(log_path)
         sim.stop_debug_recording()
 
+        def _inv_deltas(frame):
+            return [
+                entry
+                for cmd in frame.get("commands", [])
+                if cmd.get("cmd") == "set_vertex_inv_masses"
+                for entry in cmd.get("entries", [])
+            ]
+
         frames = list(iter_frames(log_path))
         self.assertEqual(len(frames), 6)
-        self.assertIn("inv_mass_deltas", frames[0])
-        self.assertIsNone(frames[0]["inv_mass_deltas"])
-        self.assertIsNone(frames[1]["inv_mass_deltas"])
+        self.assertEqual(_inv_deltas(frames[0]), [])
+        self.assertEqual(_inv_deltas(frames[1]), [])
         self.assertEqual(
-            {d["vertex_idx"]: d["inv_mass"] for d in frames[2]["inv_mass_deltas"]},
+            {d["vertex_idx"]: d["inv_mass"] for d in _inv_deltas(frames[2])},
             {6: 1.5, 2: 2.0},
         )
-        self.assertIsNone(frames[3]["inv_mass_deltas"])
+        self.assertEqual(_inv_deltas(frames[3]), [])
         self.assertEqual(
-            {d["vertex_idx"]: d["inv_mass"] for d in frames[4]["inv_mass_deltas"]},
+            {d["vertex_idx"]: d["inv_mass"] for d in _inv_deltas(frames[4])},
             {6: 0.8},
         )
-        self.assertIsNone(frames[5]["inv_mass_deltas"])
+        self.assertEqual(_inv_deltas(frames[5]), [])
 
-        # 折り畳み関数単体検証
-        meta = read_metadata(log_path)
-        m3 = inv_masses_at_frame(log_path, meta, 3)
+        # チェックポイント上の動的 inv_masses 状態検証
+        m3 = frames[3]["checkpoint"]["dynamic_state"]["inv_masses"]
         self.assertAlmostEqual(float(m3[6]), 1.5, places=6)
         self.assertAlmostEqual(float(m3[2]), 2.0, places=6)
-        m4 = inv_masses_at_frame(log_path, meta, 4)
+        m4 = frames[4]["checkpoint"]["dynamic_state"]["inv_masses"]
         self.assertAlmostEqual(float(m4[6]), 0.8, places=6)
 
         # 1. F0 -> F5 フル区間リプレイ
@@ -190,8 +194,14 @@ class TestInvMassReplay(unittest.TestCase):
         sim.stop_debug_recording()
 
         frames = list(iter_frames(log_path))
-        self.assertEqual(frames[2]["positions"], [])
-        self.assertEqual(frames[2]["inv_mass_deltas"], [{"vertex_idx": 6, "inv_mass": 1.25}])
+        self.assertIsNone(frames[2].get("checkpoint"))
+        inv_cmds_2 = [
+            entry
+            for cmd in frames[2].get("commands", [])
+            if cmd.get("cmd") == "set_vertex_inv_masses"
+            for entry in cmd.get("entries", [])
+        ]
+        self.assertEqual(inv_cmds_2, [{"vertex_idx": 6, "inv_mass": 1.25}])
 
         rp = ClothReplayer(log_path)
         results = rp.replay_range(0, 4, compare=True)
@@ -199,10 +209,9 @@ class TestInvMassReplay(unittest.TestCase):
         self.assertTrue(by_idx[4]["compared"])
         self.assertEqual(by_idx[4]["max_diff"], 0.0)
 
-    def test_legacy_log_without_inv_mass_deltas_uses_waypoint_fallback(self):
-        """inv_mass_deltas を持たない旧ログで WaypointManager フォールバックにより WP解放が復元されること。"""
-        new_log_path = os.path.join(self.temp_dir, "with_deltas.jsonl.gz")
-        legacy_log_path = os.path.join(self.temp_dir, "legacy_no_deltas.jsonl.gz")
+    def test_waypoint_release_recorded_and_exact_replay(self):
+        """WaypointManager による WP 解放がコマンド記録され、全区間・途中開始で誤差ゼロ再現されること。"""
+        log_path = os.path.join(self.temp_dir, "wp_release_v4.jsonl.gz")
         pos, edges, faces, sewing, inv_masses = self._build_two_triangle_strip()
 
         sim = taremin_cloth_core.ClothSimulator(
@@ -217,7 +226,6 @@ class TestInvMassReplay(unittest.TestCase):
             sewing_shrink_speed=3.0,
         )
         sim.set_gravity(0.0, 0.0, -9.81)
-        # 両布端の背面頂点を緩く保持し、0-3-6が寄りやすくする
         sim.set_pin(1, pos[1].tolist(), 1.0)
         sim.set_pin(4, pos[4].tolist(), 1.0)
 
@@ -234,7 +242,7 @@ class TestInvMassReplay(unittest.TestCase):
             pass_dist=0.015,
         )
 
-        sim.start_debug_recording("LegacyWpFallback", max_frames=30)
+        sim.start_debug_recording("WpReleaseV4", max_frames=30)
         out = np.zeros(len(pos) * 3, dtype=np.float32)
         released_at = None
         for fi in range(8):
@@ -247,36 +255,25 @@ class TestInvMassReplay(unittest.TestCase):
         self.assertIsNotNone(released_at, "テスト条件上で Waypoint が解放されること")
         self.assertLess(released_at, 6)
 
-        sim.save_debug_recording(new_log_path)
+        sim.save_debug_recording(log_path)
         sim.stop_debug_recording()
 
-        # inv_mass_deltas キーを取り除いて旧形式ログを生成
-        with gzip.open(new_log_path, "rt", encoding="utf-8") as fin, gzip.open(
-            legacy_log_path, "wt", encoding="utf-8"
-        ) as fout:
-            for line in fin:
-                rec = json.loads(line)
-                if rec.get("record_type") == "frame":
-                    rec.pop("inv_mass_deltas", None)
-                fout.write(json.dumps(rec) + "\n")
-
-        rp = ClothReplayer(legacy_log_path)
-        res_full = rp.replay_range(0, 7, compare=True)
+        rp = ClothReplayer(log_path)
+        res_full = rp.replay_range(None, 7, compare=True)
         for r in res_full:
             self.assertEqual(
                 r["max_diff"],
                 0.0,
-                f"Legacy WP fallback full replay diverged at F{r['frame_index']}",
+                f"WP release full replay diverged at F{r['frame_index']}",
             )
 
-        # 解放途中のフレーム以降から開始しても正確であること
         mid_start = released_at + 1
         res_mid = rp.replay_range(mid_start, 7, compare=True)
         for r in res_mid:
             self.assertEqual(
                 r["max_diff"],
                 0.0,
-                f"Legacy WP fallback mid replay diverged at F{r['frame_index']}",
+                f"WP release mid replay diverged at F{r['frame_index']}",
             )
 
     def test_force_pair_cache_override_survives_param_deltas(self):

@@ -550,6 +550,7 @@ def step_cloth_object(
     from ..preferences import is_async_readback_experimental_enabled
     use_async = (
         not _is_baking
+        and not (hasattr(sim, "is_debug_recording") and sim.is_debug_recording())
         and is_async_readback_experimental_enabled(scene)
         and settings is not None
         and bool(getattr(settings, "enable_async_readback", False))
@@ -1065,6 +1066,7 @@ def bake_step_frame(bake_ctx, frame):
 
         enable_buf = (
             bool(getattr(settings, "enable_frame_buffering", False))
+            and not (hasattr(sim, "is_debug_recording") and sim.is_debug_recording())
             and hasattr(sim, "step_buffered")
             and hasattr(sim, "fetch_buffered_positions")
         )

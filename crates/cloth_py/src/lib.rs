@@ -35,6 +35,10 @@ use cloth_core::{
     remesh_cloth_to_quad_3d_with_internals_core as core_remesh_cloth_to_quad_3d_with_internals,
     QuadRemeshOptions as CoreQuadRemeshOptions,
     QuadRemeshOutput as CoreQuadRemeshOutput,
+    ReplayOverrides,
+    ReplaySession as CoreReplaySession,
+    SimInitSpec,
+    slice_debug_log as core_slice_debug_log,
 };
 
 /// GPUが利用可能かどうかを判定する
@@ -1763,6 +1767,20 @@ impl ClothSimulator {
 
     }
 
+    /// SimInitSpec JSON から直接シミュレータを構築する
+    #[staticmethod]
+    fn from_init_spec_json(json_str: &str) -> PyResult<Self> {
+        let spec: SimInitSpec = serde_json::from_str(json_str).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("SimInitSpec JSON解析失敗: {e}"))
+        })?;
+        let ctx = GpuContext::get_or_init().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("GPU初期化失敗: {e}"))
+        })?;
+        Ok(Self {
+            simulator: GpuClothSimulator::from_init_spec(ctx, &spec),
+        })
+    }
+
     /// シミュレーションを 1 フレーム進める（同期）
     /// substeps が None の場合、コアの適応サブステップ設定（または既定値）に基づき実効ステップ数を自動算出
     /// 戻り値: 実際に実行された実効サブステップ数
@@ -2749,7 +2767,7 @@ impl ClothSimulator {
 
     /// 重力の設定
     fn set_gravity(&mut self, gx: f32, gy: f32, gz: f32) {
-        self.simulator.gravity = [gx, gy, gz];
+        self.simulator.set_gravity(gx, gy, gz);
     }
 
     /// 減衰率の設定
@@ -3625,6 +3643,258 @@ fn taremin_cloth_core(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(remesh_pattern_2d, m)?)?;
     m.add_function(wrap_pyfunction!(remesh_cloth_to_quad_3d, m)?)?;
     m.add_function(wrap_pyfunction!(remesh_cloth_to_quad_3d_ext, m)?)?;
+    m.add_function(wrap_pyfunction!(slice_debug_log, m)?)?;
     m.add_class::<ClothSimulator>()?;
+    m.add_class::<PyReplaySession>()?;
     Ok(())
+}
+
+/// v4 デバッグログの指定フレーム区間を切り出して自己完結ログへ保存する
+#[pyfunction]
+fn slice_debug_log(src_path: &str, start_frame: u32, end_frame: u32, out_path: &str) -> PyResult<usize> {
+    core_slice_debug_log(
+        std::path::Path::new(src_path),
+        start_frame,
+        end_frame,
+        std::path::Path::new(out_path),
+    )
+    .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+}
+
+/// Rustコアで完結する v4 リプレイセッション
+#[pyclass(name = "ReplaySession")]
+pub struct PyReplaySession {
+    session: CoreReplaySession,
+}
+
+#[pymethods]
+impl PyReplaySession {
+    #[new]
+    fn new(log_path: &str) -> PyResult<Self> {
+        let session = CoreReplaySession::from_file(std::path::Path::new(log_path))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)?;
+        Ok(Self { session })
+    }
+
+    #[getter]
+    fn frame_indices(&self) -> Vec<u32> {
+        self.session
+            .log
+            .frames
+            .iter()
+            .map(|f| f.frame_index)
+            .collect()
+    }
+
+    #[getter]
+    fn full_frame_indices(&self) -> Vec<u32> {
+        self.session.log.full_frame_indices()
+    }
+
+    #[getter]
+    fn num_vertices(&self) -> u32 {
+        self.session.log.init_spec.positions.len() as u32
+    }
+
+    fn nearest_full_frame(&self, frame_idx: u32) -> Option<u32> {
+        self.session.log.nearest_full_frame(frame_idx)
+    }
+
+    fn count_full_frames(&self) -> usize {
+        self.session.log.count_full_frames()
+    }
+
+    #[pyo3(signature = (frame_idx=None, force_pair_cache=None))]
+    fn initialize_at_frame<'py>(
+        &mut self,
+        py: Python<'py>,
+        frame_idx: Option<u32>,
+        force_pair_cache: Option<bool>,
+    ) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let ctx = GpuContext::get_or_init().map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("GPU初期化失敗: {e}"))
+        })?;
+        let overrides = ReplayOverrides { force_pair_cache };
+        let cp = self
+            .session
+            .initialize_at_frame(ctx, frame_idx, overrides)
+            .map_err(pyo3::exceptions::PyValueError::new_err)?;
+        let rows: Vec<Vec<f32>> = cp.positions.iter().map(|p| p.to_vec()).collect();
+        PyArray2::from_vec2(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("配列変換失敗: {e}")))
+    }
+
+    fn step_frame(&mut self, py: Python<'_>, target_frame_idx: u32) -> PyResult<()> {
+        py.allow_threads(|| self.session.step_frame(target_frame_idx))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    }
+
+    fn prepare_frame_before_step(
+        &mut self,
+        py: Python<'_>,
+        target_frame_idx: u32,
+    ) -> PyResult<(f32, u32)> {
+        py.allow_threads(|| self.session.prepare_frame_before_step(target_frame_idx))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    }
+
+    #[pyo3(signature = (dt_sub=0.0016666667))]
+    fn step_single_substep(&mut self, py: Python<'_>, dt_sub: f32) -> PyResult<()> {
+        py.allow_threads(|| self.session.step_single_substep(dt_sub))
+            .map_err(pyo3::exceptions::PyRuntimeError::new_err)
+    }
+
+    fn get_positions<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        let verts = sim.read_vertices();
+        let rows: Vec<Vec<f32>> = verts.into_iter().map(|v| v.position.to_vec()).collect();
+        PyArray2::from_vec2(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("配列変換失敗: {e}")))
+    }
+
+    fn get_velocities<'py>(&self, py: Python<'py>) -> PyResult<Bound<'py, PyArray2<f32>>> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        let verts = sim.read_vertices();
+        let rows: Vec<Vec<f32>> = verts.into_iter().map(|v| v.velocity.to_vec()).collect();
+        PyArray2::from_vec2(py, &rows)
+            .map_err(|e| pyo3::exceptions::PyRuntimeError::new_err(format!("配列変換失敗: {e}")))
+    }
+
+    fn get_active_pairs(&self) -> PyResult<(u32, u32, Vec<Vec<u32>>, Vec<Vec<u32>>)> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        let (vt_count, ee_count, vt_pairs, ee_pairs) = sim.get_active_pairs();
+        Ok((
+            vt_count,
+            ee_count,
+            vt_pairs.iter().map(|p| p.to_vec()).collect(),
+            ee_pairs.iter().map(|p| p.to_vec()).collect(),
+        ))
+    }
+
+    fn get_config_json(&self) -> PyResult<String> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        serde_json::to_string(&sim.export_config()).map_err(|e| {
+            pyo3::exceptions::PyRuntimeError::new_err(format!("設定シリアライズ失敗: {e}"))
+        })
+    }
+
+    fn get_config_hash(&self) -> PyResult<u64> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.config_hash_u64())
+    }
+
+    fn get_enable_pair_cache(&self) -> PyResult<bool> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.enable_pair_cache())
+    }
+
+    fn get_pair_cache_stats(&self) -> PyResult<(u32, u32, u32, u32)> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.get_pair_cache_stats())
+    }
+
+    fn get_sewing_priority_scale(&self) -> PyResult<f32> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.sewing_priority_scale())
+    }
+
+    fn get_edge_rest_length(&self, edge_idx: u32) -> PyResult<f32> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.get_edge_rest_length(edge_idx))
+    }
+
+    fn apply_config_json(&mut self, json_str: &str) -> PyResult<()> {
+        let sim = self.session.sim.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        let cfg: cloth_core::config::SimConfig = serde_json::from_str(json_str).map_err(|e| {
+            pyo3::exceptions::PyValueError::new_err(format!("設定JSONの解析に失敗: {e}"))
+        })?;
+        sim.apply_config(&cfg);
+        Ok(())
+    }
+
+    fn effective_substeps(&self) -> PyResult<u32> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.effective_substeps())
+    }
+
+    fn effective_solver_iterations(&self) -> PyResult<u32> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.effective_solver_iterations())
+    }
+
+    fn set_profiling_enabled(&mut self, enable: bool) -> PyResult<bool> {
+        let sim = self.session.sim.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.set_profiling_enabled(enable))
+    }
+
+    fn take_profile(&self) -> PyResult<Vec<(String, f32)>> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        Ok(sim.take_profile())
+    }
+
+    fn save_profile_trace(&self, path: &str) -> PyResult<()> {
+        let sim = self.session.sim.as_ref().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        sim.save_profile_trace(std::path::Path::new(path))
+            .map_err(|e| pyo3::exceptions::PyIOError::new_err(format!("プロファイル保存失敗: {e}")))
+    }
+
+    fn set_solver_iterations(&mut self, iterations: u32) -> PyResult<()> {
+        let sim = self.session.sim.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        sim.set_solver_iterations(iterations);
+        Ok(())
+    }
+
+    #[pyo3(signature = (relief_factor, max_displacement_ratio, exclude_neighbors=true, enable_normal_untangling=true, max_iterations=256))]
+    fn set_self_collision_options(
+        &mut self,
+        relief_factor: f32,
+        max_displacement_ratio: f32,
+        exclude_neighbors: bool,
+        enable_normal_untangling: bool,
+        max_iterations: u32,
+    ) -> PyResult<()> {
+        let sim = self.session.sim.as_mut().ok_or_else(|| {
+            pyo3::exceptions::PyRuntimeError::new_err("ReplaySession が未初期化です")
+        })?;
+        sim.set_self_collision_options(
+            relief_factor,
+            max_displacement_ratio,
+            exclude_neighbors,
+            enable_normal_untangling,
+            max_iterations,
+        );
+        Ok(())
+    }
 }

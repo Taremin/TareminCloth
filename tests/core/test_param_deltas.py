@@ -81,15 +81,18 @@ class TestParamDeltas(unittest.TestCase):
         self.assertEqual(len(frames), 6)
         # frame 0-2: 変更なし
         for i in (0, 1, 2):
-            self.assertIsNone(frames[i].get("param_deltas"), f"F{i}")
+            cfg_cmds = [c for c in frames[i]["commands"] if c.get("cmd") == "apply_config"]
+            self.assertEqual(cfg_cmds, [], f"F{i}")
         # frame 3: 変更あり
-        d3 = frames[3].get("param_deltas")
-        self.assertIsInstance(d3, dict)
+        cfg_cmds_3 = [c for c in frames[3]["commands"] if c.get("cmd") == "apply_config"]
+        self.assertEqual(len(cfg_cmds_3), 1)
+        d3 = cfg_cmds_3[0]["config"]
         self.assertEqual(d3["gravity"], [0.0, 0.0, 5.0])
         self.assertEqual(d3["tension_stiffness"], 3000.0)
         # frame 4-5: 変更なし
-        self.assertIsNone(frames[4].get("param_deltas"))
-        self.assertIsNone(frames[5].get("param_deltas"))
+        for i in (4, 5):
+            cfg_cmds = [c for c in frames[i]["commands"] if c.get("cmd") == "apply_config"]
+            self.assertEqual(cfg_cmds, [], f"F{i}")
 
     def test_replay_reproduces_mid_change(self):
         lp = self._record_with_mid_change()
@@ -150,18 +153,19 @@ class TestParamDeltas(unittest.TestCase):
         sim.stop_debug_recording()
 
         frames = {f["frame_index"]: f for f in self.rp.iter_frames(lp)}
-        self.assertIsNone(frames[0].get("elastic_scales"))
-        self.assertIsNone(frames[1].get("elastic_scales"))
-        esc = frames[2].get("elastic_scales")
-        self.assertIsInstance(esc, list)
+        for i in (0, 1):
+            cmds = [c for c in frames[i]["commands"] if c.get("cmd") == "set_edge_rest_length_scales"]
+            self.assertEqual(cmds, [], f"F{i}")
+        esc_cmds = [c for c in frames[2]["commands"] if c.get("cmd") == "set_edge_rest_length_scales"]
+        self.assertEqual(len(esc_cmds), 1)
+        esc = esc_cmds[0]["entries"]
         self.assertEqual({e["edge_idx"] for e in esc}, {0, 1})
         for e in esc:
             self.assertAlmostEqual(e["scale"], 0.99, places=5)
 
         rp = self.rp.ClothReplayer(lp)
         # 折り畳み適用で自然長が一致すること (決定的)
-        rp.create_simulator(np.array(frames[0]["positions"], dtype=np.float32))
-        self.assertTrue(rp.apply_elastic_at(3))
+        rp.initialize_at_frame(3)
         for e in (0, 1):
             self.assertAlmostEqual(
                 rp.sim.get_edge_rest_length(e),
@@ -190,8 +194,7 @@ class TestParamDeltas(unittest.TestCase):
         lp = os.path.join(self.temp_dir, "thick.jsonl.gz")
         sim.save_debug_recording(lp)
         sim.stop_debug_recording()
-        with gzip.open(lp, "rt", encoding="utf-8") as f:
-            meta = json.loads(f.readline())["metadata"]
+        meta = self.rp.read_metadata(lp)
         self.assertEqual(len(meta["thicknesses"]), len(pos))
         self.assertTrue(all(abs(t - 0.007) < 1e-9 for t in meta["thicknesses"]))
         self.assertEqual(len(meta["layer_ids"]), len(pos))

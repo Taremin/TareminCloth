@@ -99,14 +99,16 @@ class TestBoneSdfRecording(unittest.TestCase):
         sim.save_debug_recording(lp)
         sim.stop_debug_recording()
 
-        with gzip.open(lp, "rt", encoding="utf-8") as f:
-            meta = json.loads(f.readline())["metadata"]
-        rec = meta.get("bone_sdf")
-        self.assertIsInstance(rec, dict)
+        header = self.rp.read_header(lp)
+        assets = self.rp.read_assets(lp)
+        asset_id = header["initial_checkpoint"].get("bone_sdf_asset")
+        self.assertIsNotNone(asset_id)
+        self.assertIsNone(header["initial_checkpoint"].get("dynamic_bone_sdf_asset"))
+        rec = assets[asset_id]
+        self.assertEqual(rec["kind"], "bone_sdf_texture")
         self.assertEqual((rec["width"], rec["height"], rec["depth"]),
                          (self.W, self.H, self.D))
-        self.assertEqual(base64.b64decode(rec["texture_base64"]), self.tex)
-        self.assertFalse(rec.get("dynamic_enabled", False))
+        self.assertEqual(base64.b64decode(rec["rg16f_base64"]), self.tex)
         got_infos = np.array(rec["bone_infos"], dtype=np.float32)
         np.testing.assert_array_equal(got_infos, self.infos)
 
@@ -130,7 +132,8 @@ class TestBoneSdfRecording(unittest.TestCase):
 
         frames = {f["frame_index"]: f for f in self.rp.iter_frames(lp)}
         for i in range(3):
-            bt = frames[i].get("bone_transforms")
+            cp = frames[i].get("checkpoint") or {}
+            bt = cp.get("bone_transforms")
             self.assertIsInstance(bt, dict, f"F{i}")
             np.testing.assert_allclose(
                 np.array(bt["world"], dtype=np.float32), mirs[i][0],
@@ -146,8 +149,8 @@ class TestBoneSdfRecording(unittest.TestCase):
             self.assertTrue(r["compared"])
             self.assertLess(r["max_diff"], 1e-4, f"F{r['frame_index']}")
 
-    def test_old_log_without_bone(self):
-        """bone_sdfなしログでは復元系が無操作になること。"""
+    def test_log_without_bone(self):
+        """bone_sdfなしログでは関連アセットがNoneであり、通常再生できること。"""
         pos = np.array([[0, 0, 1], [1, 0, 1], [1, 1, 1], [0, 1, 1]], dtype=np.float32)
         edges = np.array([[0, 1], [1, 2], [2, 3], [3, 0], [0, 2]], dtype=np.uint32)
         faces = np.array([[0, 1, 2], [0, 2, 3]], dtype=np.uint32)
@@ -159,13 +162,73 @@ class TestBoneSdfRecording(unittest.TestCase):
         sim.stop_debug_recording()
 
         rp = self.rp.ClothReplayer(lp)
-        self.assertIsNone(rp.metadata.get("bone_sdf"))
-        p0 = np.array([f for f in self.rp.iter_frames(lp)][0]["positions"],
-                      dtype=np.float32)
-        rp.create_simulator(p0)
-        self.assertFalse(rp.setup_bone_sdf(rp.sim))
-        self.assertFalse(rp.apply_frame_bone({"bone_transforms": None}))
-        self.assertFalse(rp.apply_frame_bone({}))
+        init_cp = rp.header["initial_checkpoint"]
+        self.assertIsNone(init_cp.get("bone_sdf_asset"))
+        self.assertIsNone(init_cp.get("dynamic_bone_sdf_asset"))
+        results = rp.replay_range(None, 0, compare=True)
+        self.assertEqual(len(results), 1)
+        self.assertLess(results[0]["max_diff"], 1e-5)
+
+    def test_dynamic_bone_sdf_recording_and_replay(self):
+        """動的ボーンSDFセットアップとdirty付き更新の記録・完全再現。"""
+        pos, edges, faces, inv = self._cloth_inside()
+        sim = self.core.ClothSimulator(pos, edges, faces, inv)
+        sim.set_gravity(0.0, 0.0, -9.81)
+
+        # ボーンローカル座標で中心(0.5, 0.5, 0.5)付近の微小四面体コライダー
+        rest_verts = np.array([
+            [0.35, 0.35, 0.35],
+            [0.65, 0.35, 0.35],
+            [0.50, 0.65, 0.35],
+            [0.50, 0.50, 0.65],
+        ], dtype=np.float32)
+        bone_indices = np.zeros((4, 4), dtype=np.uint32)
+        bone_weights = np.array([[1.0, 0.0, 0.0, 0.0]] * 4, dtype=np.float32)
+        tri_sources = np.array([
+            [0, 1, 2, 0],
+            [0, 1, 3, 0],
+            [1, 2, 3, 0],
+            [2, 0, 3, 0],
+        ], dtype=np.uint32)
+        tri_weights = np.ones((4, 3), dtype=np.float32) / 3.0
+        bind_inv = np.eye(4, dtype=np.float32).reshape(1, 4, 4)
+
+        sim.setup_dynamic_bone_sdf(
+            16, 16, 16, 16,
+            self.infos,
+            rest_verts,
+            bone_indices,
+            bone_weights,
+            tri_sources,
+            tri_weights,
+            bind_inv,
+            update_interval=1,
+        )
+        sim.start_debug_recording("DynBone", max_frames=10)
+        for i in range(3):
+            w = translate_x(0.04 * i)
+            iw = np.linalg.inv(w.astype(np.float64)).astype(np.float32)
+            sim.update_bone_transforms(w, iw, np.array([0], dtype=np.uint32))
+            sim.step(1.0 / 60.0, 2)
+        lp = os.path.join(self.temp_dir, "dyn_bone.jsonl.gz")
+        sim.save_debug_recording(lp)
+        sim.stop_debug_recording()
+
+        header = self.rp.read_header(lp)
+        assets = self.rp.read_assets(lp)
+        dyn_id = header["initial_checkpoint"].get("dynamic_bone_sdf_asset")
+        self.assertIsNotNone(dyn_id)
+        self.assertEqual(assets[dyn_id]["kind"], "dynamic_bone_sdf_setup")
+
+        rp = self.rp.ClothReplayer(lp)
+        full_results = rp.replay_range(None, 2, compare=True)
+        self.assertEqual(len(full_results), 3)
+        for r in full_results:
+            self.assertLess(r["max_diff"], 1e-5, f"Full F{r['frame_index']}")
+
+        mid_results = rp.replay_range(1, 2, compare=True)
+        self.assertEqual(len(mid_results), 1)
+        self.assertLess(mid_results[0]["max_diff"], 1e-5)
 
 
 if __name__ == "__main__":

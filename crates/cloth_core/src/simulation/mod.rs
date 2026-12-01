@@ -4,6 +4,7 @@ pub mod pipeline_cache;
 pub mod dispatch;
 pub mod recording;
 pub mod config_impl;
+pub mod command;
 pub(crate) mod profile;
 #[cfg(test)]
 pub mod tests;
@@ -41,7 +42,7 @@ fn quota_for_budget(budget: u32, num_vertices: u32) -> u32 {
 }
 
 /// 動的ボーンSDF（GPU LBS + インメモリSDF更新）の初期設定データ
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DynamicBoneSdfSetup {
     pub rest_verts: Vec<GpuSkinningVertex>,
     pub tri_sources: Vec<GpuBoneTriangleSource>,
@@ -353,6 +354,19 @@ pub struct GpuClothSimulator {
     pub(crate) current_frame_seq: u64,
     pub(crate) adaptive_staging_idx: usize,
     pub(crate) adaptive_status: [Option<std::sync::Arc<std::sync::atomic::AtomicU8>>; 2],
+    // v4 Command Log × Checkpoint 再現・構築用メタデータおよびダーティ追跡
+    pub(crate) default_layer_id: u32,
+    pub(crate) default_thickness: f32,
+    pub(crate) enable_coarse_constraints: bool,
+    pub(crate) wrinkle_texture_snapshot: Option<crate::replay_types::WrinkleTextureSnapshot>,
+    pub(crate) pending_config_dirty: bool,
+    pub(crate) pending_pins_dirty: bool,
+    pub(crate) pending_colliders_dirty: bool,
+    pub(crate) pending_bone_transforms_dirty: bool,
+    pub(crate) static_bone_sdf_generation: u64,
+    pub(crate) dynamic_bone_sdf_generation: u64,
+    pub(crate) wrinkle_texture_generation: u64,
+    pub(crate) sync_async_fallback_positions: Option<Vec<f32>>,
 }
 
 
@@ -690,6 +704,18 @@ impl GpuClothSimulator {
             current_frame_seq: 1,
             adaptive_staging_idx: 0,
             adaptive_status: [None, None],
+            default_layer_id: mesh.vertices.first().map(|v| v.layer_id).unwrap_or(0),
+            default_thickness: mesh.vertices.first().map(|v| v.thickness).unwrap_or(0.005),
+            enable_coarse_constraints: mesh.coarse_constraint_count > 0,
+            wrinkle_texture_snapshot: None,
+            pending_config_dirty: false,
+            pending_pins_dirty: false,
+            pending_colliders_dirty: false,
+            pending_bone_transforms_dirty: false,
+            static_bone_sdf_generation: 0,
+            dynamic_bone_sdf_generation: 0,
+            wrinkle_texture_generation: 0,
+            sync_async_fallback_positions: None,
         };
         // ATOMIC モード指定時は初回から必要なため、ここで先行生成する
         if solver_mode == 1 {
@@ -703,6 +729,11 @@ impl GpuClothSimulator {
     /// - 1: PAIR_CACHE (I-Cloth 接触候補ペアキャッシュ)
     /// - 2: VERTEX_VERTEX (仮想頂点サンプリング + 純粋球対球V-V)
     pub fn set_self_collision_algorithm(&mut self, algo: u32) {
+        self.set_self_collision_algorithm_raw(algo);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_self_collision_algorithm_raw(&mut self, algo: u32) {
         if algo == 1 {
             self.shared.ensure_pair();
             self.enable_pair_cache = true;
@@ -723,6 +754,16 @@ impl GpuClothSimulator {
 
     /// 適応サブステップ設定を更新する
     pub fn set_adaptive_substep_options(
+        &mut self,
+        enabled: bool,
+        min_substeps: u32,
+        max_substeps: u32,
+    ) {
+        self.set_adaptive_substep_options_raw(enabled, min_substeps, max_substeps);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_adaptive_substep_options_raw(
         &mut self,
         enabled: bool,
         min_substeps: u32,
@@ -760,6 +801,11 @@ impl GpuClothSimulator {
 
     /// 低サブステップ時のイテレーション自動補償 (Auto Compensate Iterations) を設定する
     pub fn set_auto_compensate_iterations(&mut self, enabled: bool) {
+        self.set_auto_compensate_iterations_raw(enabled);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_auto_compensate_iterations_raw(&mut self, enabled: bool) {
         self.auto_compensate_iterations = enabled;
     }
 
@@ -775,18 +821,33 @@ impl GpuClothSimulator {
 
     /// 歪み駆動型の適応制御オプションを設定する
     pub fn set_strain_adaptive_options(&mut self, enabled: bool, tolerance: f32) {
+        self.set_strain_adaptive_options_raw(enabled, tolerance);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_strain_adaptive_options_raw(&mut self, enabled: bool, tolerance: f32) {
         self.enable_strain_adaptive = enabled;
         self.strain_tolerance = tolerance.clamp(0.0001, 0.1);
     }
 
     /// 布の厚みを設定し、CFL特性長を再計算する
     pub fn set_thickness(&mut self, thickness: f32) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetThickness { thickness });
+    }
+
+    pub(crate) fn set_thickness_raw(&mut self, thickness: f32) {
         self.cloth_thickness = thickness.max(0.0001);
         self.mesh_char_len = (self.cloth_thickness * 2.0).min(self.mesh_char_len.max(0.001)).max(0.001);
     }
 
     /// マウスドラッグやコライダー移動など外部から生じた変位量を通知する (次ステップのCFL計算に加算)
     pub fn note_external_displacement(&mut self, disp: f32) {
+        if disp > self.pending_external_displacement {
+            let _ = self.execute(crate::replay_types::SimCommand::NoteExternalDisplacement { disp });
+        }
+    }
+
+    pub(crate) fn note_external_displacement_raw(&mut self, disp: f32) {
         if disp > self.pending_external_displacement {
             self.pending_external_displacement = disp;
         }
@@ -805,6 +866,11 @@ impl GpuClothSimulator {
     /// 接触候補ペアキャッシュ (Active Pair Caching) の有効/無効を設定する。
     /// 初回有効化時は共有パイプラインの遅延生成のため約 1 秒のヒッチが発生する。
     pub fn set_enable_pair_cache(&mut self, enable: bool) {
+        self.set_enable_pair_cache_raw(enable);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_enable_pair_cache_raw(&mut self, enable: bool) {
         if enable {
             self.shared.ensure_pair();
         }
@@ -834,6 +900,27 @@ impl GpuClothSimulator {
         horizon_scale: f32,
         max_horizon: f32,
     ) {
+        self.set_pair_cache_options_raw(
+            max_vt_pairs,
+            max_ee_pairs,
+            margin_mode,
+            safety_margin,
+            horizon_scale,
+            max_horizon,
+        );
+        self.pending_config_dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_pair_cache_options_raw(
+        &mut self,
+        max_vt_pairs: u32,
+        max_ee_pairs: u32,
+        margin_mode: u32,
+        safety_margin: f32,
+        horizon_scale: f32,
+        max_horizon: f32,
+    ) {
         // 上限262144でクランプ (頂点数連動の割合制を大規模メッシュまで維持)
         self.pair_cache_max_vt_pairs = max_vt_pairs.clamp(64, 262144);
         self.pair_cache_max_ee_pairs = max_ee_pairs.clamp(64, 262144);
@@ -852,6 +939,11 @@ impl GpuClothSimulator {
 
     /// 最終サブステップ直進フォールバックの有効/無効を設定する
     pub fn set_enable_pair_cache_final_fallback(&mut self, enable: bool) {
+        self.set_enable_pair_cache_final_fallback_raw(enable);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_enable_pair_cache_final_fallback_raw(&mut self, enable: bool) {
         self.enable_pair_cache_final_fallback = enable;
     }
 
@@ -920,6 +1012,24 @@ impl GpuClothSimulator {
 
     /// 自己衝突および貫通解消オプションを設定する
     pub fn set_self_collision_options(
+        &mut self,
+        relief_factor: f32,
+        max_displacement_ratio: f32,
+        exclude_neighbors: bool,
+        enable_normal_untangling: bool,
+        max_iterations: u32,
+    ) {
+        self.set_self_collision_options_raw(
+            relief_factor,
+            max_displacement_ratio,
+            exclude_neighbors,
+            enable_normal_untangling,
+            max_iterations,
+        );
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_self_collision_options_raw(
         &mut self,
         relief_factor: f32,
         max_displacement_ratio: f32,
@@ -1007,12 +1117,22 @@ impl GpuClothSimulator {
 
     /// エッジ詳細接触マージン倍率を設定する (1.0 = 標準, 1.2〜1.5 = 安全マージン付き)
     pub fn set_edge_margin_scale(&mut self, scale: f32) {
+        self.set_edge_margin_scale_raw(scale);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_edge_margin_scale_raw(&mut self, scale: f32) {
         self.edge_margin_scale = scale.max(1.0);
         self.update_edge_collision_params();
     }
 
     /// エッジ詳細接触マージン固定加算値を設定する (m単位, 0.0 = 加算なし, 0.005 = 5mm安全クリアランス)
     pub fn set_edge_margin_offset(&mut self, offset: f32) {
+        self.set_edge_margin_offset_raw(offset);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_edge_margin_offset_raw(&mut self, offset: f32) {
         self.edge_margin_offset = offset.max(0.0);
         self.update_edge_collision_params();
     }
@@ -1020,6 +1140,11 @@ impl GpuClothSimulator {
     /// エッジ詳細接触判定の有効/無効を設定する。
     /// 初回有効化時は共有パイプラインの遅延生成のため約 0.3 秒のヒッチが発生する。
     pub fn set_enable_edge_collision(&mut self, enable: bool) {
+        self.set_enable_edge_collision_raw(enable);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_enable_edge_collision_raw(&mut self, enable: bool) {
         if enable {
             self.shared.ensure_edge();
         }
@@ -1029,6 +1154,11 @@ impl GpuClothSimulator {
     /// 自己衝突・レイヤー衝突処理の有効/無効を設定する。
     /// 初回有効化時は共有パイプラインの遅延生成のため約 2 秒のヒッチが発生する。
     pub fn set_enable_self_collision(&mut self, enable: bool) {
+        self.set_enable_self_collision_raw(enable);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_enable_self_collision_raw(&mut self, enable: bool) {
         if enable {
             self.shared.ensure_self_collision();
             self.shared.ensure_hash();
@@ -1055,22 +1185,42 @@ impl GpuClothSimulator {
     /// mode: 0: 外側のみ, 1: 外側+Post-Relaxation, 2: 反復内のみ, 3: 反復内+Post-Relaxation
     /// relaxation_iters: Post-Relaxation時の距離拘束反復回数
     pub fn set_coupled_self_collision_options(&mut self, mode: u32, relaxation_iters: u32) {
+        self.set_coupled_self_collision_options_raw(mode, relaxation_iters);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_coupled_self_collision_options_raw(&mut self, mode: u32, relaxation_iters: u32) {
         self.coupled_self_collision_mode = mode;
         self.post_collision_relaxation_iters = relaxation_iters;
     }
 
     /// コライダー衝突拘束を反復ループ内で同調解決するか（Coupled XPBD）、反復外で1回解決するかを設定する
     pub fn set_coupled_collider(&mut self, enabled: bool) {
+        self.set_coupled_collider_raw(enabled);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_coupled_collider_raw(&mut self, enabled: bool) {
         self.coupled_collider = enabled;
     }
 
     /// 低サブステップ・侵入リスク時にコライダー衝突を自動で Coupled 解決に強制切り替えするかを設定する
     pub fn set_auto_coupled_on_low_substeps(&mut self, enabled: bool) {
+        self.set_auto_coupled_on_low_substeps_raw(enabled);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_auto_coupled_on_low_substeps_raw(&mut self, enabled: bool) {
         self.auto_coupled_on_low_substeps = enabled;
     }
 
     /// 自己衝突判定を実行するサブステップ間隔を設定する (1: 毎サブステップ, 2: 2サブステップ毎)
     pub fn set_self_collision_substep_interval(&mut self, interval: u32) {
+        self.set_self_collision_substep_interval_raw(interval);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_self_collision_substep_interval_raw(&mut self, interval: u32) {
         self.self_collision_substep_interval = interval.max(1);
     }
 
@@ -1081,6 +1231,11 @@ impl GpuClothSimulator {
 
     /// エッジ対エッジ自己衝突判定を実行するサブステップ間隔を設定する (0: 無効, 1: 毎サブステップ, 2: 2サブステップ毎)
     pub fn set_self_collision_ee_substep_interval(&mut self, interval: u32) {
+        self.set_self_collision_ee_substep_interval_raw(interval);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_self_collision_ee_substep_interval_raw(&mut self, interval: u32) {
         self.self_collision_ee_substep_interval = interval;
     }
 
@@ -1091,11 +1246,21 @@ impl GpuClothSimulator {
 
     /// 拘束解決の反復回数を設定する (1 サブステップあたり)
     pub fn set_solver_iterations(&mut self, iterations: u32) {
+        self.set_solver_iterations_raw(iterations);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_solver_iterations_raw(&mut self, iterations: u32) {
         self.solver_iterations = iterations.max(1);
     }
 
     /// 重力ベクトルを設定する
     pub fn set_gravity(&mut self, gx: f32, gy: f32, gz: f32) {
+        self.set_gravity_raw(gx, gy, gz);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_gravity_raw(&mut self, gx: f32, gy: f32, gz: f32) {
         self.gravity = [gx, gy, gz];
     }
 
@@ -1106,6 +1271,22 @@ impl GpuClothSimulator {
 
     /// 剛性4種（引張・圧縮・せん断・曲げ）を動的に更新する
     pub fn set_stiffness_all(
+        &mut self,
+        tension_stiffness: f32,
+        compression_stiffness: f32,
+        shear_stiffness: f32,
+        bending_stiffness: f32,
+    ) {
+        self.set_stiffness_all_raw(
+            tension_stiffness,
+            compression_stiffness,
+            shear_stiffness,
+            bending_stiffness,
+        );
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_stiffness_all_raw(
         &mut self,
         tension_stiffness: f32,
         compression_stiffness: f32,
@@ -1213,11 +1394,21 @@ impl GpuClothSimulator {
     }
 
     pub fn set_sewing_stiffness(&mut self, stiffness: f32) {
+        self.set_sewing_stiffness_raw(stiffness);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_sewing_stiffness_raw(&mut self, stiffness: f32) {
         self.sewing_stiffness = stiffness.max(1.0);
     }
 
     /// 縫合の収縮速度 (m/s) を動的に更新し、進行中の自然長を維持したまま GPU バッファへ反映する
     pub fn set_sewing_shrink_speed(&mut self, speed: f32) {
+        self.set_sewing_shrink_speed_raw(speed);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_sewing_shrink_speed_raw(&mut self, speed: f32) {
         let clamped = if speed.is_finite() { speed.max(0.0) } else { 1.0 };
         let changed = (self.sewing_shrink_speed - clamped).abs() > 1e-7;
         self.sewing_shrink_speed = clamped;
@@ -1243,6 +1434,11 @@ impl GpuClothSimulator {
     /// 布の面密度 (kg/m2) を設定する。記録・署名用の値であり、
     /// GPUバッファの書き換えは行わない (質量は頂点逆質量バッファで確定済み)。
     pub fn set_areal_density(&mut self, density: f32) {
+        self.set_areal_density_raw(density);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_areal_density_raw(&mut self, density: f32) {
         if density.is_finite() {
             self.areal_density = density.clamp(0.0, 100.0);
         }
@@ -1250,11 +1446,21 @@ impl GpuClothSimulator {
 
     /// 縫合完了時の密着ロック有効/無効を設定する
     pub fn set_enable_sewing_lock(&mut self, enabled: bool) {
+        self.set_enable_sewing_lock_raw(enabled);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_enable_sewing_lock_raw(&mut self, enabled: bool) {
         self.enable_sewing_lock = enabled;
     }
 
     /// 縫合の密着・吸着判定距離 (m) を設定する
     pub fn set_sewing_lock_distance(&mut self, dist: f32) {
+        self.set_sewing_lock_distance_raw(dist);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_sewing_lock_distance_raw(&mut self, dist: f32) {
         self.sewing_lock_distance = dist.max(0.0);
     }
 
@@ -1264,6 +1470,19 @@ impl GpuClothSimulator {
     /// 設定変更時はラッチ状態をリセットし、次フレームから再評価する。
     #[allow(clippy::too_many_arguments)]
     pub fn set_sewing_priority_options(
+        &mut self,
+        enabled: bool,
+        threshold: f32,
+        merge_dist: f32,
+        ramp_frames: u32,
+        max_frames: u32,
+    ) {
+        self.set_sewing_priority_options_raw(enabled, threshold, merge_dist, ramp_frames, max_frames);
+        self.pending_config_dirty = true;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn set_sewing_priority_options_raw(
         &mut self,
         enabled: bool,
         threshold: f32,
@@ -1316,6 +1535,21 @@ impl GpuClothSimulator {
         ramp_t: f32,
         ratio: f32,
     ) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetSewingPriorityState {
+            latched,
+            frame,
+            ramp_t,
+            ratio,
+        });
+    }
+
+    pub(crate) fn set_sewing_priority_state_raw(
+        &mut self,
+        latched: bool,
+        frame: u32,
+        ramp_t: f32,
+        ratio: f32,
+    ) {
         self.sewing_priority_latched = latched;
         self.sewing_priority_frame = frame;
         self.sewing_priority_ramp_t = ramp_t.clamp(0.0, 1.0);
@@ -1332,6 +1566,7 @@ impl GpuClothSimulator {
         if !self.sewing_priority_enabled || self.sewing_constraints.is_empty() {
             return (1.0, 1.0, true);
         }
+        self.flush_pending_inputs();
         let ratio = Self::compute_sewing_closure_ratio(
             positions,
             &self.sewing_constraints,
@@ -1357,6 +1592,16 @@ impl GpuClothSimulator {
             self.sewing_priority_ramp_t = 1.0;
         } else {
             self.sewing_priority_ramp_t = 0.0;
+        }
+        if self.debug_recorder.is_recording() {
+            self.debug_recorder.push_command(
+                crate::replay_types::SimCommand::SetSewingPriorityState {
+                    latched: self.sewing_priority_latched,
+                    frame: self.sewing_priority_frame,
+                    ramp_t: self.sewing_priority_ramp_t,
+                    ratio: self.sewing_priority_ratio,
+                },
+            );
         }
         (ratio, self.sewing_priority_scale(), self.sewing_priority_latched)
     }
@@ -1460,12 +1705,28 @@ impl GpuClothSimulator {
     }
 
     pub fn set_damping(&mut self, damping: f32) {
+        self.set_damping_raw(damping);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_damping_raw(&mut self, damping: f32) {
         self.air_damping = damping.max(0.0);
         self.recompute_effective_damping();
     }
 
     /// 減衰4種（引張・圧縮・せん断・曲げ）を反映して減衰率を設定する（冪等）
     pub fn set_damping_all(
+        &mut self,
+        tension_damp: f32,
+        compression_damp: f32,
+        shear_damp: f32,
+        bending_damp: f32,
+    ) {
+        self.set_damping_all_raw(tension_damp, compression_damp, shear_damp, bending_damp);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_damping_all_raw(
         &mut self,
         tension_damp: f32,
         compression_damp: f32,
@@ -1481,6 +1742,25 @@ impl GpuClothSimulator {
 
     /// 指定された元エッジインデックス群に対して自然長スケール（倍率）を設定し、GPUバッファに反映する
     pub fn set_edge_rest_length_scales(&mut self, edge_indices: &[u32], scales: &[f32]) {
+        self.flush_pending_inputs();
+        self.set_edge_rest_length_scales_raw(edge_indices, scales);
+        if self.debug_recorder.is_recording() {
+            let count = edge_indices.len().min(scales.len());
+            let entries: Vec<crate::replay_types::ElasticScaleRecord> = (0..count)
+                .map(|i| crate::replay_types::ElasticScaleRecord {
+                    edge_idx: edge_indices[i],
+                    scale: scales[i].max(0.01),
+                })
+                .collect();
+            if !entries.is_empty() {
+                self.debug_recorder.push_command(
+                    crate::replay_types::SimCommand::SetEdgeRestLengthScales { entries },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_edge_rest_length_scales_raw(&mut self, edge_indices: &[u32], scales: &[f32]) {
         let count = edge_indices.len().min(scales.len());
         let mut changed = false;
 
@@ -1508,6 +1788,10 @@ impl GpuClothSimulator {
 
     /// 全エッジの自然長を初期長（スケール 1.0）にリセットし、GPUバッファに反映する
     pub fn reset_edge_rest_lengths(&mut self) {
+        let _ = self.execute(crate::replay_types::SimCommand::ResetEdgeRestLengths);
+    }
+
+    pub(crate) fn reset_edge_rest_lengths_raw(&mut self) {
         if self.distance_constraints.len() != self.initial_distance_rest_lengths.len() {
             return;
         }
@@ -1525,6 +1809,29 @@ impl GpuClothSimulator {
 
     /// 指定された元エッジインデックス群に対して剛性倍率 (stiffness_multiplier) を設定し、GPUバッファに反映する
     pub fn set_edge_stiffness_multipliers(&mut self, edge_indices: &[u32], multipliers: &[f32]) {
+        self.flush_pending_inputs();
+        self.set_edge_stiffness_multipliers_raw(edge_indices, multipliers);
+        if self.debug_recorder.is_recording() {
+            let count = edge_indices.len().min(multipliers.len());
+            let entries: Vec<crate::replay_types::EdgeStiffnessRecord> = (0..count)
+                .map(|i| crate::replay_types::EdgeStiffnessRecord {
+                    edge_idx: edge_indices[i],
+                    multiplier: if multipliers[i].is_finite() {
+                        multipliers[i].max(1e-3)
+                    } else {
+                        1.0
+                    },
+                })
+                .collect();
+            if !entries.is_empty() {
+                self.debug_recorder.push_command(
+                    crate::replay_types::SimCommand::SetEdgeStiffnessMultipliers { entries },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_edge_stiffness_multipliers_raw(&mut self, edge_indices: &[u32], multipliers: &[f32]) {
         if self.edge_stiffness_multipliers.len() != self.distance_constraints.len() {
             self.edge_stiffness_multipliers
                 .resize(self.distance_constraints.len(), 1.0);
@@ -1557,6 +1864,10 @@ impl GpuClothSimulator {
 
     /// 全エッジの剛性倍率を 1.0 にリセットし、GPUバッファに反映する
     pub fn reset_edge_stiffness_multipliers(&mut self) {
+        let _ = self.execute(crate::replay_types::SimCommand::ResetEdgeStiffnessMultipliers);
+    }
+
+    pub(crate) fn reset_edge_stiffness_multipliers_raw(&mut self) {
         if self.edge_stiffness_multipliers.iter().all(|&m| (m - 1.0).abs() <= 1e-6) {
             return;
         }
@@ -1615,6 +1926,11 @@ impl GpuClothSimulator {
 
     /// 球コライダーを追加
     pub fn add_sphere_collider(&mut self, center: [f32; 3], radius: f32, friction: f32, restitution: f32) {
+        self.add_sphere_collider_raw(center, radius, friction, restitution);
+        self.pending_colliders_dirty = true;
+    }
+
+    pub(crate) fn add_sphere_collider_raw(&mut self, center: [f32; 3], radius: f32, friction: f32, restitution: f32) {
         self.colliders.push(GpuCollider {
             collider_type: 0,
             friction,
@@ -1630,6 +1946,11 @@ impl GpuClothSimulator {
 
     /// カプセルコライダーを追加
     pub fn add_capsule_collider(&mut self, a: [f32; 3], b: [f32; 3], radius: f32, friction: f32, restitution: f32) {
+        self.add_capsule_collider_raw(a, b, radius, friction, restitution);
+        self.pending_colliders_dirty = true;
+    }
+
+    pub(crate) fn add_capsule_collider_raw(&mut self, a: [f32; 3], b: [f32; 3], radius: f32, friction: f32, restitution: f32) {
         self.colliders.push(GpuCollider {
             collider_type: 1,
             friction,
@@ -1645,6 +1966,11 @@ impl GpuClothSimulator {
 
     /// 平面コライダーを追加
     pub fn add_plane_collider(&mut self, point: [f32; 3], normal: [f32; 3], friction: f32, restitution: f32) {
+        self.add_plane_collider_raw(point, normal, friction, restitution);
+        self.pending_colliders_dirty = true;
+    }
+
+    pub(crate) fn add_plane_collider_raw(&mut self, point: [f32; 3], normal: [f32; 3], friction: f32, restitution: f32) {
         self.colliders.push(GpuCollider {
             collider_type: 2,
             friction,
@@ -1660,6 +1986,11 @@ impl GpuClothSimulator {
 
     /// メッシュ三角形コライダーを設定
     pub fn set_mesh_triangles(&mut self, triangles: &[GpuMeshTriangle]) {
+        self.set_mesh_triangles_raw(triangles);
+        self.pending_colliders_dirty = true;
+    }
+
+    pub(crate) fn set_mesh_triangles_raw(&mut self, triangles: &[GpuMeshTriangle]) {
         self.mesh_triangles = triangles.to_vec();
         self.upload_colliders();
     }
@@ -1667,6 +1998,11 @@ impl GpuClothSimulator {
     /// すべてのコライダー（球、カプセル、平面、動的メッシュ三角形）をクリア
     /// 注: ボーンSDFコライダーは静的アセットのためクリアしません（clear_bone_sdf_collidersを使用）
     pub fn clear_colliders(&mut self) {
+        self.clear_colliders_raw();
+        self.pending_colliders_dirty = true;
+    }
+
+    pub(crate) fn clear_colliders_raw(&mut self) {
         self.colliders.clear();
         self.mesh_triangles.clear();
         self.upload_colliders();
@@ -1674,6 +2010,39 @@ impl GpuClothSimulator {
 
     /// ボーンSDFコライダーの3Dテクスチャアトラスおよび静的情報を設定
     pub fn set_bone_sdf_colliders(
+        &mut self,
+        width: u32,
+        height: u32,
+        depth: u32,
+        texture_data: &[u8],
+        bone_infos: &[GpuBoneInfo],
+    ) {
+        self.flush_pending_inputs();
+        self.set_bone_sdf_colliders_raw(width, height, depth, texture_data, bone_infos);
+        if self.debug_recorder.is_recording() {
+            let flat_infos = self.bone_infos_flat();
+            let asset_id = self.debug_recorder.assets.insert_bone_sdf_texture(
+                width,
+                height,
+                depth,
+                texture_data,
+                flat_infos,
+            );
+            self.debug_recorder.asset_cache.static_bone_sdf =
+                Some((self.static_bone_sdf_generation, asset_id.clone()));
+            self.debug_recorder.asset_cache.dynamic_bone_sdf = None;
+            self.debug_recorder
+                .push_command(crate::replay_types::SimCommand::SetBoneSdf { asset_id });
+            let (world, inv_world) = self.bone_transforms_snapshot();
+            self.debug_recorder.sync_bone_transforms_snapshot(
+                &world,
+                &inv_world,
+                &self.active_dirty_bone_indices,
+            );
+        }
+    }
+
+    pub(crate) fn set_bone_sdf_colliders_raw(
         &mut self,
         width: u32,
         height: u32,
@@ -1762,10 +2131,17 @@ impl GpuClothSimulator {
                 ],
             };
             let default_transforms = vec![identity_transform; self.bone_infos.len()];
-            self.update_bone_transforms(&default_transforms);
+            self.update_bone_transforms_raw(&default_transforms);
         }
 
         self.enable_bone_sdf = !self.bone_infos.is_empty();
+        self.dynamic_sdf_setup = None;
+        self.enable_dynamic_bone_sdf = false;
+        self.active_dirty_bone_indices = None;
+        self.dynamic_sdf_initial_baked = false;
+        self.dynamic_sdf_frame_counter = 0;
+        self.static_bone_sdf_generation = self.static_bone_sdf_generation.wrapping_add(1);
+        self.dynamic_bone_sdf_generation = self.dynamic_bone_sdf_generation.wrapping_add(1);
 
         // 4. BindGroup を再作成
         self.recreate_collider_bind_group();
@@ -1909,6 +2285,11 @@ impl GpuClothSimulator {
 
     /// 各ボーンのワールド変換行列を更新（毎フレーム実行）
     pub fn update_bone_transforms(&mut self, transforms: &[GpuBoneTransform]) {
+        self.update_bone_transforms_raw(transforms);
+        self.pending_bone_transforms_dirty = true;
+    }
+
+    pub(crate) fn update_bone_transforms_raw(&mut self, transforms: &[GpuBoneTransform]) {
         self.bone_transforms = transforms.to_vec();
         if !self.bone_transforms.is_empty() {
             let req_size = (self.bone_transforms.len() * std::mem::size_of::<GpuBoneTransform>()) as u64;
@@ -1985,21 +2366,44 @@ impl GpuClothSimulator {
 
     /// ボーンSDFコライダーをクリア・無効化
     pub fn clear_bone_sdf_colliders(&mut self) {
+        let _ = self.execute(crate::replay_types::SimCommand::ClearBoneSdf);
+    }
+
+    pub(crate) fn clear_bone_sdf_colliders_raw(&mut self) {
         self.bone_infos.clear();
         self.bone_transforms.clear();
         self.enable_bone_sdf = false;
         self.enable_dynamic_bone_sdf = false;
         self.dynamic_sdf_setup = None;
+        self.active_dirty_bone_indices = None;
+        self.dynamic_sdf_initial_baked = false;
+        self.dynamic_sdf_frame_counter = 0;
+        self.static_bone_sdf_generation = self.static_bone_sdf_generation.wrapping_add(1);
+        self.dynamic_bone_sdf_generation = self.dynamic_bone_sdf_generation.wrapping_add(1);
         self.upload_colliders();
     }
 
     /// 動的ボーンSDFの有効/無効を切り替え
     pub fn set_dynamic_bone_sdf_enabled(&mut self, enabled: bool) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetDynamicBoneSdfOptions {
+            enabled,
+            update_interval: self.dynamic_sdf_update_interval,
+        });
+    }
+
+    pub(crate) fn set_dynamic_bone_sdf_enabled_raw(&mut self, enabled: bool) {
         self.enable_dynamic_bone_sdf = enabled && self.dynamic_sdf_setup.is_some();
     }
 
     /// 動的ボーンSDFの更新間隔（フレーム数）を設定
     pub fn set_dynamic_bone_sdf_update_interval(&mut self, interval: u32) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetDynamicBoneSdfOptions {
+            enabled: self.enable_dynamic_bone_sdf,
+            update_interval: interval,
+        });
+    }
+
+    pub(crate) fn set_dynamic_bone_sdf_update_interval_raw(&mut self, interval: u32) {
         self.dynamic_sdf_update_interval = interval.max(1);
     }
 
@@ -2042,6 +2446,32 @@ impl GpuClothSimulator {
 
     /// 動的ボーンSDF（GPU LBS + インメモリSDF更新）パイプラインのセットアップ
     pub fn setup_dynamic_bone_sdf(&mut self, setup: DynamicBoneSdfSetup) {
+        self.flush_pending_inputs();
+        let setup_for_record = if self.debug_recorder.is_recording() {
+            Some(setup.clone())
+        } else {
+            None
+        };
+        self.setup_dynamic_bone_sdf_raw(setup);
+        if let Some(s) = setup_for_record {
+            if self.dynamic_sdf_setup.is_some() {
+                let asset_id = self.debug_recorder.assets.insert_dynamic_bone_sdf_setup(s);
+                self.debug_recorder.asset_cache.dynamic_bone_sdf =
+                    Some((self.dynamic_bone_sdf_generation, asset_id.clone()));
+                self.debug_recorder.asset_cache.static_bone_sdf = None;
+                self.debug_recorder
+                    .push_command(crate::replay_types::SimCommand::SetupDynamicBoneSdf { asset_id });
+                let (world, inv_world) = self.bone_transforms_snapshot();
+                self.debug_recorder.sync_bone_transforms_snapshot(
+                    &world,
+                    &inv_world,
+                    &self.active_dirty_bone_indices,
+                );
+            }
+        }
+    }
+
+    pub(crate) fn setup_dynamic_bone_sdf_raw(&mut self, setup: DynamicBoneSdfSetup) {
         let num_verts = setup.rest_verts.len();
         let num_tris = setup.tri_sources.len();
         let num_bones = setup.bone_bind_inv_matrices.len();
@@ -2355,10 +2785,49 @@ impl GpuClothSimulator {
         self.active_dirty_bone_indices = None;
         self.dynamic_sdf_initial_baked = false;
         self.enable_dynamic_bone_sdf = true;
+        self.static_bone_sdf_generation = self.static_bone_sdf_generation.wrapping_add(1);
+        self.dynamic_bone_sdf_generation = self.dynamic_bone_sdf_generation.wrapping_add(1);
+    }
+
+    /// 動的ボーンSDF復元時用: 現在のボーン姿勢で全ボーンSDFを即時・同期再ベイクする
+    pub(crate) fn force_rebake_dynamic_bone_sdf_all(&mut self) {
+        if self.dynamic_sdf_setup.is_none() || self.bone_transforms.is_empty() {
+            return;
+        }
+        let saved_enabled = self.enable_dynamic_bone_sdf;
+        let saved_interval = self.dynamic_sdf_update_interval;
+        let saved_counter = self.dynamic_sdf_frame_counter;
+        let saved_initial = self.dynamic_sdf_initial_baked;
+        let saved_dirty = self.active_dirty_bone_indices.take();
+
+        self.enable_dynamic_bone_sdf = true;
+        self.dynamic_sdf_update_interval = 1;
+        self.dynamic_sdf_frame_counter = 0;
+        self.dynamic_sdf_initial_baked = false;
+
+        let mut encoder = self.context.device.create_command_encoder(
+            &wgpu::CommandEncoderDescriptor {
+                label: Some("Replay Restore Dynamic Bone SDF Bake Encoder"),
+            },
+        );
+        self.dispatch_dynamic_bone_sdf_update(&mut encoder);
+        self.context.queue.submit(Some(encoder.finish()));
+        self.context.device.poll(wgpu::Maintain::Wait);
+
+        self.enable_dynamic_bone_sdf = saved_enabled;
+        self.dynamic_sdf_update_interval = saved_interval;
+        self.dynamic_sdf_frame_counter = saved_counter;
+        self.dynamic_sdf_initial_baked = saved_initial;
+        self.active_dirty_bone_indices = saved_dirty;
     }
 
     /// 動的ボーンSDFのDirtyボーンインデックス（再ベイク対象）を設定
     pub fn set_dynamic_bone_sdf_dirty_bones(&mut self, dirty_bones: Option<Vec<u32>>) {
+        self.set_dynamic_bone_sdf_dirty_bones_raw(dirty_bones);
+        self.pending_bone_transforms_dirty = true;
+    }
+
+    pub(crate) fn set_dynamic_bone_sdf_dirty_bones_raw(&mut self, dirty_bones: Option<Vec<u32>>) {
         self.active_dirty_bone_indices = dirty_bones;
     }
 
@@ -2619,6 +3088,19 @@ impl GpuClothSimulator {
         enable_single_sided_recovery: bool,
         sweep_margin: f32,
     ) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetColliderOptions {
+            enable_cluster_culling,
+            enable_single_sided_recovery,
+            sweep_margin_offset: sweep_margin,
+        });
+    }
+
+    pub(crate) fn set_collider_options_raw(
+        &mut self,
+        enable_cluster_culling: bool,
+        enable_single_sided_recovery: bool,
+        sweep_margin: f32,
+    ) {
         self.enable_collider_cluster_culling = enable_cluster_culling;
         self.enable_single_sided_recovery = enable_single_sided_recovery;
         self.collider_sweep_margin_offset = sweep_margin;
@@ -2812,6 +3294,11 @@ impl GpuClothSimulator {
 
     /// 動的ピンを設定・更新する
     pub fn set_pin_target(&mut self, vertex_idx: u32, target_pos: [f32; 3], weight: f32) {
+        self.set_pin_target_raw(vertex_idx, target_pos, weight);
+        self.pending_pins_dirty = true;
+    }
+
+    pub(crate) fn set_pin_target_raw(&mut self, vertex_idx: u32, target_pos: [f32; 3], weight: f32) {
         if vertex_idx < self.num_vertices {
             self.dynamic_pins.insert(
                 vertex_idx,
@@ -2839,6 +3326,16 @@ impl GpuClothSimulator {
     /// 複数の動的ピンを一括設定・更新する (単一upload_pinsで確定)。
     /// 長さ不一致時は最短に切り詰め、範囲外頂点は無視する。
     pub fn set_pin_targets_batch(
+        &mut self,
+        indices: &[u32],
+        targets: &[[f32; 3]],
+        weights: &[f32],
+    ) {
+        self.set_pin_targets_batch_raw(indices, targets, weights);
+        self.pending_pins_dirty = true;
+    }
+
+    pub(crate) fn set_pin_targets_batch_raw(
         &mut self,
         indices: &[u32],
         targets: &[[f32; 3]],
@@ -2879,6 +3376,11 @@ impl GpuClothSimulator {
 
     /// 指定頂点の動的ピンを解除する
     pub fn release_pin(&mut self, vertex_idx: u32) {
+        self.release_pin_raw(vertex_idx);
+        self.pending_pins_dirty = true;
+    }
+
+    pub(crate) fn release_pin_raw(&mut self, vertex_idx: u32) {
         if self.dynamic_pins.remove(&vertex_idx).is_some() {
             self.upload_pins();
             if (vertex_idx as usize) < self.original_inv_masses.len() {
@@ -2891,6 +3393,11 @@ impl GpuClothSimulator {
 
     /// 複数の動的ピンを一括解除する (GPU転送・upload_pinsは末尾で1回のみ実行)。
     pub fn release_pins_batch(&mut self, indices: &[u32]) {
+        self.release_pins_batch_raw(indices);
+        self.pending_pins_dirty = true;
+    }
+
+    pub(crate) fn release_pins_batch_raw(&mut self, indices: &[u32]) {
         let mut removed_any = false;
         for &vertex_idx in indices {
             if self.dynamic_pins.remove(&vertex_idx).is_some() {
@@ -2909,6 +3416,11 @@ impl GpuClothSimulator {
 
     /// すべての動的ピンを解除する
     pub fn clear_dynamic_pins(&mut self) {
+        self.clear_dynamic_pins_raw();
+        self.pending_pins_dirty = true;
+    }
+
+    pub(crate) fn clear_dynamic_pins_raw(&mut self) {
         for &v_idx in self.dynamic_pins.keys() {
             if (v_idx as usize) < self.original_inv_masses.len() {
                 let orig_m = self.original_inv_masses[v_idx as usize];
@@ -2923,6 +3435,26 @@ impl GpuClothSimulator {
     /// 特定頂点の逆質量 (inv_mass) を動的に更新する (GPUバッファへの即時反映)。
     /// original_inv_masses も更新され、動的ピン解除時の基準値となる。
     pub fn set_vertex_inv_masses(&mut self, indices: &[u32], inv_masses: &[f32]) {
+        self.flush_pending_inputs();
+        self.set_vertex_inv_masses_raw(indices, inv_masses);
+        if self.debug_recorder.is_recording() {
+            let count = indices.len().min(inv_masses.len());
+            let entries: Vec<crate::replay_types::InvMassRecord> = (0..count)
+                .filter(|&i| (indices[i] as usize) < self.num_vertices as usize)
+                .map(|i| crate::replay_types::InvMassRecord {
+                    vertex_idx: indices[i],
+                    inv_mass: inv_masses[i],
+                })
+                .collect();
+            if !entries.is_empty() {
+                self.debug_recorder.push_command(
+                    crate::replay_types::SimCommand::SetVertexInvMasses { entries },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_vertex_inv_masses_raw(&mut self, indices: &[u32], inv_masses: &[f32]) {
         let count = indices.len().min(inv_masses.len());
         for i in 0..count {
             let v_idx = indices[i];
@@ -3023,6 +3555,11 @@ impl GpuClothSimulator {
     /// ATOMIC への初回切り替え時は共有パイプラインの遅延生成のため
     /// 約 0.5 秒のヒッチが発生する。
     pub fn set_solver_mode(&mut self, mode: u32) {
+        self.set_solver_mode_raw(mode);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_solver_mode_raw(&mut self, mode: u32) {
         if mode == 1 {
             self.shared.ensure_atomic();
         }
@@ -3031,6 +3568,11 @@ impl GpuClothSimulator {
 
     /// ワークグループサイズを設定する（共有パイプラインを差し替えて実効サイズを同期）
     pub fn set_workgroup_size(&mut self, wg_size: u32) {
+        self.set_workgroup_size_raw(wg_size);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn set_workgroup_size_raw(&mut self, wg_size: u32) {
         let normalized = crate::simulation::pipeline_cache::normalize_workgroup_size(wg_size);
         if normalized != self.shared.workgroup_size {
             let (shared, _) = crate::simulation::pipeline_cache::get_or_create_shared(&self.context, normalized);
@@ -3041,6 +3583,10 @@ impl GpuClothSimulator {
 
     /// ドレープガイド有効フラグを設定する
     pub fn set_enable_wrinkle_field(&mut self, enable: bool) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetWrinkleFieldEnabled { enabled: enable });
+    }
+
+    pub(crate) fn set_enable_wrinkle_field_raw(&mut self, enable: bool) {
         if enable {
             self.shared.ensure_wrinkle_field();
         }
@@ -3058,6 +3604,10 @@ impl GpuClothSimulator {
 
     /// ドレープガイドのメタパラメータを設定する
     pub fn set_wrinkle_field_params(&mut self, params: &WrinkleFieldParams) {
+        let _ = self.execute(crate::replay_types::SimCommand::SetWrinkleFieldParams { params: *params });
+    }
+
+    pub(crate) fn set_wrinkle_field_params_raw(&mut self, params: &WrinkleFieldParams) {
         self.wrinkle_field_params = *params;
         self.wrinkle_field_params.enabled = if self.enable_wrinkle_field { 1 } else { 0 };
         if let Some(ref buffer) = self.wrinkle_field_params_buffer {
@@ -3076,13 +3626,64 @@ impl GpuClothSimulator {
         r_min: f32,
         r_max: f32,
     ) {
+        self.flush_pending_inputs();
+        self.set_wrinkle_field_texture_2d_raw(width, height, rgba_bytes, z_min, z_max, r_min, r_max);
+        if self.debug_recorder.is_recording() {
+            if width == 0 || height == 0 || rgba_bytes.is_empty() {
+                self.debug_recorder.asset_cache.wrinkle_texture = None;
+                self.debug_recorder
+                    .push_command(crate::replay_types::SimCommand::ClearWrinkleFieldTexture);
+            } else {
+                let asset_id = self.debug_recorder.assets.insert_wrinkle_texture_2d(
+                    width,
+                    height,
+                    rgba_bytes,
+                    [z_min, z_max],
+                    [r_min, r_max],
+                );
+                self.debug_recorder.asset_cache.wrinkle_texture =
+                    Some((self.wrinkle_texture_generation, asset_id.clone()));
+                self.debug_recorder.push_command(
+                    crate::replay_types::SimCommand::SetWrinkleFieldTexture2d { asset_id },
+                );
+            }
+        }
+    }
+
+    pub(crate) fn set_wrinkle_field_texture_2d_raw(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba_bytes: &[u8],
+        z_min: f32,
+        z_max: f32,
+        r_min: f32,
+        r_max: f32,
+    ) {
+        self.wrinkle_texture_generation = self.wrinkle_texture_generation.wrapping_add(1);
         if width == 0 || height == 0 || rgba_bytes.is_empty() {
             self.wrinkle_texture = None;
             self.wrinkle_texture_view = None;
             self.wrinkle_field_bind_group = None;
             self.wrinkle_texture_dims = None;
+            self.wrinkle_texture_snapshot = None;
+            self.wrinkle_field_params.use_texture = 0;
+            if let Some(ref buffer) = self.wrinkle_field_params_buffer {
+                self.context.queue.write_buffer(
+                    buffer,
+                    0,
+                    bytemuck::bytes_of(&self.wrinkle_field_params),
+                );
+            }
             return;
         }
+        self.wrinkle_texture_snapshot = Some(crate::replay_types::WrinkleTextureSnapshot {
+            width,
+            height,
+            rgba_bytes: rgba_bytes.to_vec(),
+            z_range: [z_min, z_max],
+            r_range: [r_min, r_max],
+        });
 
         // 同一寸法の高速パス: テクスチャ・ビュー・BindGroup を再生成せず中身だけ更新する。
         // インタラクティブ編集中のフルベイク連打時のオブジェクト churn と hitch を除去する。

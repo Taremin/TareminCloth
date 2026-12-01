@@ -17,7 +17,15 @@ if project_root not in sys.path:
     sys.path.insert(0, project_root)
 
 import taremin_cloth_core
-from taremin_cloth.replayer import ClothReplayer, read_metadata, iter_frames, get_frame
+from taremin_cloth.replayer import (
+    ClothReplayer,
+    frame_colliders_for_render,
+    frame_pins,
+    get_frame,
+    iter_frames,
+    read_assets,
+    read_metadata,
+)
 from taremin_cloth import log_tools
 
 
@@ -75,15 +83,18 @@ class TestReplayerStandalone(unittest.TestCase):
         self.assertEqual(meta["num_vertices"], 4)
         self.assertEqual(meta["gravity"], [0.0, 0.0, -9.81])
 
+        assets = read_assets(self.log_path)
         frames = list(iter_frames(self.log_path))
         self.assertEqual(len(frames), 5)
         for idx, f in enumerate(frames):
             self.assertEqual(f["frame_index"], idx)
             # 各フレームにピンとコライダーが記録されていること
-            self.assertEqual(len(f["pins"]), 1)
-            self.assertEqual(f["pins"][0]["vertex_idx"], 0)
-            self.assertEqual(len(f["colliders"]), 1)
-            self.assertEqual(f["colliders"][0]["type"], "sphere")
+            pins = frame_pins(f)
+            self.assertEqual(len(pins), 1)
+            self.assertEqual(pins[0]["vertex_idx"], 0)
+            cols = frame_colliders_for_render(f, assets=assets)
+            self.assertEqual(len(cols), 1)
+            self.assertEqual(cols[0]["type"], "sphere")
 
     def test_replayer_exact_match(self):
         """ClothReplayer による完全再現と座標完全一致の検証"""
@@ -121,16 +132,48 @@ class TestReplayerStandalone(unittest.TestCase):
         sliced_frames = list(iter_frames(slice_path))
         self.assertEqual(len(sliced_frames), 3)
 
-        # 2. make-test
-        test_py_path = os.path.join(self.temp_dir, "test_auto_generated.py")
-        args_make_test = type("Args", (), {
-            "log_file": self.log_path,
-            "frame": 3,
-            "lookback": 2,
-            "output": test_py_path,
-        })()
-        log_tools.cmd_make_test(args_make_test)
-        self.assertTrue(os.path.exists(test_py_path))
+        # 2. make-test (通常 lookback=2 と lookback=0 の生成スクリプトが実際にPASSすること)
+        import subprocess
+        env = os.environ.copy()
+        py_paths = [python_pkg, project_root]
+        if env.get("PYTHONPATH"):
+            py_paths.append(env["PYTHONPATH"])
+        env["PYTHONPATH"] = os.pathsep.join(py_paths)
+
+        for lb, name in ((2, "test_auto_generated.py"), (0, "test_auto_generated_lb0.py")):
+            test_py_path = os.path.join(self.temp_dir, name)
+            args_make_test = type("Args", (), {
+                "log_file": self.log_path,
+                "frame": 3,
+                "lookback": lb,
+                "output": test_py_path,
+            })()
+            log_tools.cmd_make_test(args_make_test)
+            self.assertTrue(os.path.exists(test_py_path))
+            with open(test_py_path, "r", encoding="utf-8") as f:
+                src = f.read()
+            self.assertIn("start_frame_idx=None", src)
+            mod_name = os.path.splitext(name)[0]
+            runner_code = (
+                "import sys, tests, unittest; "
+                f"sys.path.insert(0, {self.temp_dir!r}); "
+                f"suite = unittest.defaultTestLoader.loadTestsFromName({mod_name!r}); "
+                "res = unittest.TextTestRunner(verbosity=2).run(suite); "
+                "sys.exit(0 if res.wasSuccessful() else 1)"
+            )
+            proc = subprocess.run(
+                [sys.executable, "-c", runner_code],
+                cwd=self.temp_dir,
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"make-test 生成テスト (lookback={lb}) の実行に失敗:\n{proc.stdout}\n{proc.stderr}",
+            )
 
         # 3. render
         render_png_path = os.path.join(self.temp_dir, "render_f2.png")

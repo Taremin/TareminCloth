@@ -611,6 +611,24 @@ impl GpuClothSimulator {
         if self.num_vertices == 0 {
             return;
         }
+        self.flush_pending_inputs();
+        if self.debug_recorder.is_recording() {
+            self.debug_recorder.push_command(crate::replay_types::SimCommand::Step {
+                dt,
+                substeps,
+                solver_iterations: None,
+            });
+        }
+        let actual_substeps = self.step_raw(dt, substeps);
+        if self.debug_recorder.is_recording() {
+            self.record_current_frame(actual_substeps);
+        }
+    }
+
+    pub(crate) fn step_raw(&mut self, dt: f32, substeps: u32) -> u32 {
+        if self.num_vertices == 0 {
+            return 0;
+        }
 
         let actual_substeps = self.compute_effective_substeps(dt, substeps);
         let _actual_iters = self.compute_effective_iterations(actual_substeps);
@@ -664,14 +682,26 @@ impl GpuClothSimulator {
             self.adaptive_status[read_idx] = Some(status);
             // CPUは一切待機しない！ブロッキングゼロで即座にリターン！
         }
-
-        if self.debug_recorder.is_recording() {
-            self.record_current_frame(dt, actual_substeps);
-        }
+        actual_substeps
     }
 
     /// 単一サブステップのみ計算を進める（オンデマンド・サブステップ顕微鏡解析用）
     pub fn step_single_substep(&mut self, dt_sub: f32) {
+        if self.num_vertices == 0 {
+            return;
+        }
+        self.flush_pending_inputs();
+        if self.debug_recorder.is_recording() {
+            self.debug_recorder
+                .push_command(crate::replay_types::SimCommand::StepSingleSubstep { dt_sub });
+        }
+        self.step_single_substep_raw(dt_sub);
+        if self.debug_recorder.is_recording() {
+            self.record_current_frame(1);
+        }
+    }
+
+    pub(crate) fn step_single_substep_raw(&mut self, dt_sub: f32) {
         if self.num_vertices == 0 {
             return;
         }
@@ -693,10 +723,28 @@ impl GpuClothSimulator {
         if self.num_vertices == 0 || total_substeps == 0 {
             return 0;
         }
+        self.flush_pending_inputs();
+        if self.debug_recorder.is_recording() {
+            self.debug_recorder.push_command(crate::replay_types::SimCommand::InstantDrape {
+                total_substeps,
+                drape_damping,
+            });
+        }
+        let executed = self.instant_drape_raw(total_substeps, drape_damping);
+        if self.debug_recorder.is_recording() {
+            self.record_current_frame(executed);
+        }
+        executed
+    }
+
+    pub(crate) fn instant_drape_raw(&mut self, total_substeps: u32, drape_damping: f32) -> u32 {
+        if self.num_vertices == 0 || total_substeps == 0 {
+            return 0;
+        }
 
         let old_air_damping = self.air_damping;
         let effective_damping = drape_damping.max(0.5);
-        self.set_damping(effective_damping);
+        self.set_damping_raw(effective_damping);
 
         let dt_per_substep = 0.001666667; // 1/600秒 (約1.67ms) の安定小タイムステップ
         let chunk_size = 20u32;
@@ -719,7 +767,7 @@ impl GpuClothSimulator {
         }
 
         self.context.device.poll(wgpu::Maintain::Wait);
-        self.set_damping(old_air_damping);
+        self.set_damping_raw(old_air_damping);
         executed
     }
 
@@ -739,6 +787,18 @@ impl GpuClothSimulator {
     /// シミュレーションを非同期に 1 フレーム進行する（ステージングバッファへコピーし map_async 発行、CPUブロックなし）
     pub fn step_async(&mut self, dt: f32, substeps: u32) {
         if self.num_vertices == 0 {
+            return;
+        }
+        if self.debug_recorder.is_recording() {
+            if self.async_pending {
+                let mut dummy = vec![0.0f32; (self.num_vertices as usize) * 3];
+                self.fetch_positions_flat(&mut dummy);
+            }
+            self.step(dt, substeps);
+            let mut buf = vec![0.0f32; (self.num_vertices as usize) * 3];
+            self.get_positions_flat(&mut buf);
+            self.sync_async_fallback_positions = Some(buf);
+            self.async_pending = true;
             return;
         }
 
@@ -809,6 +869,13 @@ impl GpuClothSimulator {
     pub fn fetch_positions_flat(&mut self, out: &mut [f32]) -> bool {
         if !self.async_pending || self.num_vertices == 0 {
             return false;
+        }
+
+        if let Some(buf) = self.sync_async_fallback_positions.take() {
+            let copy_len = out.len().min(buf.len());
+            out[..copy_len].copy_from_slice(&buf[..copy_len]);
+            self.async_pending = false;
+            return true;
         }
 
         let read_idx = 1 - self.staging_idx;
@@ -926,6 +993,21 @@ impl GpuClothSimulator {
     /// 縫合拘束の現在自然長を復元する (GPUバッファ順の配列)。
     /// 要素数が一致しない場合は何もしない。
     pub fn set_sewing_current_rest_lengths(&mut self, values: &[f32]) {
+        self.flush_pending_inputs();
+        self.set_sewing_current_rest_lengths_raw(values);
+        if self.debug_recorder.is_recording()
+            && values.len() == self.num_sewing_constraints as usize
+            && !values.is_empty()
+        {
+            self.debug_recorder.push_command(
+                crate::replay_types::SimCommand::SetSewingRestLengths {
+                    values: values.to_vec(),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn set_sewing_current_rest_lengths_raw(&mut self, values: &[f32]) {
         use crate::mesh::GpuSewingConstraint;
         if values.len() != self.num_sewing_constraints as usize || values.is_empty() {
             return;
@@ -951,6 +1033,23 @@ impl GpuClothSimulator {
 
     /// 頂点座標および速度ベクトルをGPUバッファに直接書き込み、シミュレーション状態を任意フレームの状態へ復元する
     pub fn set_positions_and_velocities(
+        &mut self,
+        positions: &[[f32; 3]],
+        velocities: Option<&[[f32; 3]]>,
+    ) {
+        self.flush_pending_inputs();
+        self.set_positions_and_velocities_raw(positions, velocities);
+        if self.debug_recorder.is_recording() && positions.len() == self.num_vertices as usize {
+            self.debug_recorder.push_command(
+                crate::replay_types::SimCommand::SetPositionsAndVelocities {
+                    positions: positions.to_vec(),
+                    velocities: velocities.map(|v| v.to_vec()),
+                },
+            );
+        }
+    }
+
+    pub(crate) fn set_positions_and_velocities_raw(
         &mut self,
         positions: &[[f32; 3]],
         velocities: Option<&[[f32; 3]]>,
@@ -1297,6 +1396,30 @@ impl GpuClothSimulator {
         if self.num_vertices == 0 {
             return 0;
         }
+        if self.debug_recorder.is_recording() {
+            self.step(dt, substeps);
+            let slot = (self.buffered_frame_count as usize).min(self.max_buffered_frames - 1);
+            let mut encoder = self.context.device.create_command_encoder(
+                &wgpu::CommandEncoderDescriptor {
+                    label: Some("Step Buffered Fallback Copy Encoder"),
+                },
+            );
+            self.encode_extract_positions(&mut encoder);
+            let slot_size = (self.num_vertices as u64) * 3 * 4;
+            let dst_offset = (slot as u64) * slot_size;
+            encoder.copy_buffer_to_buffer(
+                &self.compact_position_buffer,
+                0,
+                &self.buffered_position_buffer,
+                dst_offset,
+                slot_size,
+            );
+            self.context.queue.submit(Some(encoder.finish()));
+            if (self.buffered_frame_count as usize) < self.max_buffered_frames {
+                self.buffered_frame_count += 1;
+            }
+            return self.buffered_frame_count;
+        }
 
         let actual_substeps = self.compute_effective_substeps(dt, substeps);
         let _actual_iters = self.compute_effective_iterations(actual_substeps);
@@ -1409,8 +1532,17 @@ impl GpuClothSimulator {
 
     /// 初期状態にリセットする
     pub fn reset(&mut self) {
-        self.dynamic_pins.clear();
-        self.upload_pins();
+        self.flush_pending_inputs();
+        self.reset_raw();
+        if self.debug_recorder.is_recording() {
+            self.debug_recorder
+                .push_command(crate::replay_types::SimCommand::Reset);
+            self.debug_recorder.sync_after_reset();
+        }
+    }
+
+    pub(crate) fn reset_raw(&mut self) {
+        self.clear_dynamic_pins_raw();
         self.sewing_priority_latched = false;
         self.sewing_priority_frame = 0;
         self.sewing_priority_ramp_t = 0.0;
@@ -1420,10 +1552,12 @@ impl GpuClothSimulator {
             0,
             bytemuck::cast_slice(&self.initial_vertices),
         );
-        self.reset_edge_rest_lengths();
-        self.reset_edge_stiffness_multipliers();
+        self.reset_edge_rest_lengths_raw();
+        self.reset_edge_stiffness_multipliers_raw();
+        self.original_inv_masses = self.initial_vertices.iter().map(|v| v.inv_mass).collect();
         self.buffered_frame_count = 0;
-        self.debug_recorder.clear();
+        self.sync_async_fallback_positions = None;
+        self.async_pending = false;
     }
 
     /// 距離拘束（Atomic Jacobi または Coloring）を単一ComputePass内でディスパッチする

@@ -16,7 +16,9 @@ pub mod smooth;
 pub mod spatial_hash;
 pub mod simulation;
 pub mod virtual_mesh;
+pub mod replay_types;
 pub mod debug_recorder;
+pub mod replay;
 pub mod renderer;
 pub mod sdf_baker;
 pub mod geometry_2d;
@@ -42,7 +44,14 @@ pub use smooth::{
 };
 pub use simulation::{DynamicBoneSdfSetup, GpuClothSimulator};
 pub use simulation::types::{GpuBoneInfo, GpuBoneTransform, GpuBoneTriangleSource, GpuSkinningVertex};
-pub use debug_recorder::{BoneFrameState, BoneSdfRecord, ColliderRecord, DebugRecordOptions, ElasticScaleRecord, FrameRecord, FrameStats, JsonlRecord, PinRecord, SimulationDebugRecorder, SimulationMetadata};
+pub use debug_recorder::SimulationDebugRecorder;
+pub use replay::{slice_debug_log, DebugLogData, ReplayOverrides, ReplaySession};
+pub use replay_types::{
+    AssetId, AssetPayload, AssetStore, BoneFrameState, CheckpointAssetCache, DebugRecordOptions,
+    EdgeStiffnessRecord, ElasticScaleRecord, FrameRecord, FrameStats, InvMassRecord, JsonlRecord,
+    MeshColliderGroup, PinRecord, PrimitiveColliderRecord, SimCheckpoint, SimCommand,
+    SimDynamicState, SimInitSpec, WrinkleTextureSnapshot, DEBUG_LOG_VERSION,
+};
 pub use renderer::{
     render_mesh_to_buffer, render_mesh_to_png_file, render_scene_to_buffer,
     render_scene_to_png_file, RenderOptions, RenderResult, SceneData,

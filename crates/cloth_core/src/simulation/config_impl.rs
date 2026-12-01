@@ -87,41 +87,46 @@ impl GpuClothSimulator {
     }
 
     /// SimConfig をシミュレータに一括適用する (再生・初期化用).
-    /// 既存 set_* の薄い集約であり、GPUバッファ更新も各 setter 経由で行う.
+    /// 既存 set_*_raw の薄い集約であり、GPUバッファ更新も各 setter 経由で行う.
     pub fn apply_config(&mut self, c: &SimConfig) {
-        self.set_gravity(c.gravity[0], c.gravity[1], c.gravity[2]);
-        self.set_damping(c.damping);
-        self.set_damping_all(
+        self.apply_config_raw(c);
+        self.pending_config_dirty = true;
+    }
+
+    pub(crate) fn apply_config_raw(&mut self, c: &SimConfig) {
+        self.set_gravity_raw(c.gravity[0], c.gravity[1], c.gravity[2]);
+        self.set_damping_raw(c.damping);
+        self.set_damping_all_raw(
             c.tension_damping,
             c.compression_damping,
             c.shear_damping,
             c.bending_damping,
         );
-        self.set_stiffness_all(
+        self.set_stiffness_all_raw(
             c.tension_stiffness,
             c.compression_stiffness,
             c.shear_stiffness,
             c.bending_stiffness,
         );
-        self.set_solver_iterations(c.solver_iterations);
-        self.set_solver_mode(c.solver_mode);
-        self.set_workgroup_size(c.workgroup_size);
-        self.set_enable_self_collision(c.enable_self_collision);
-        self.set_self_collision_options(
+        self.set_solver_iterations_raw(c.solver_iterations);
+        self.set_solver_mode_raw(c.solver_mode);
+        self.set_workgroup_size_raw(c.workgroup_size);
+        self.set_enable_self_collision_raw(c.enable_self_collision);
+        self.set_self_collision_options_raw(
             c.relief_factor,
             c.max_displacement_ratio,
             c.exclude_neighbors,
             c.enable_normal_untangling,
             c.self_collision_max_iterations,
         );
-        self.set_coupled_self_collision_options(c.coupled_mode, c.post_relaxation_iters);
-        self.set_coupled_collider(c.coupled_collider);
-        self.set_auto_coupled_on_low_substeps(c.auto_coupled_on_low_substeps);
-        self.set_self_collision_substep_interval(c.substep_interval.max(1));
-        self.set_self_collision_ee_substep_interval(c.ee_substep_interval);
-        self.set_self_collision_algorithm(c.self_collision_algorithm);
-        self.set_enable_pair_cache(c.enable_pair_cache);
-        self.set_pair_cache_options(
+        self.set_coupled_self_collision_options_raw(c.coupled_mode, c.post_relaxation_iters);
+        self.set_coupled_collider_raw(c.coupled_collider);
+        self.set_auto_coupled_on_low_substeps_raw(c.auto_coupled_on_low_substeps);
+        self.set_self_collision_substep_interval_raw(c.substep_interval.max(1));
+        self.set_self_collision_ee_substep_interval_raw(c.ee_substep_interval);
+        self.set_self_collision_algorithm_raw(c.self_collision_algorithm);
+        self.set_enable_pair_cache_raw(c.enable_pair_cache);
+        self.set_pair_cache_options_raw(
             c.pair_max_pairs,
             c.pair_max_pairs,
             c.pair_margin_mode,
@@ -129,29 +134,29 @@ impl GpuClothSimulator {
             c.pair_horizon_scale,
             c.pair_max_horizon,
         );
-        self.set_enable_pair_cache_final_fallback(c.enable_pair_final_fallback);
-        self.set_enable_edge_collision(c.enable_edge_collision);
-        self.set_edge_margin_scale(c.edge_margin_scale);
-        self.set_edge_margin_offset(c.edge_margin_offset);
-        self.set_sewing_stiffness(c.sewing_stiffness);
-        self.set_sewing_shrink_speed(c.sewing_shrink_speed);
-        self.set_enable_sewing_lock(c.enable_sewing_lock);
-        self.set_sewing_lock_distance(c.sewing_lock_distance);
-        self.set_areal_density(c.areal_density);
-        self.set_sewing_priority_options(
+        self.set_enable_pair_cache_final_fallback_raw(c.enable_pair_final_fallback);
+        self.set_enable_edge_collision_raw(c.enable_edge_collision);
+        self.set_edge_margin_scale_raw(c.edge_margin_scale);
+        self.set_edge_margin_offset_raw(c.edge_margin_offset);
+        self.set_sewing_stiffness_raw(c.sewing_stiffness);
+        self.set_sewing_shrink_speed_raw(c.sewing_shrink_speed);
+        self.set_enable_sewing_lock_raw(c.enable_sewing_lock);
+        self.set_sewing_lock_distance_raw(c.sewing_lock_distance);
+        self.set_areal_density_raw(c.areal_density);
+        self.set_sewing_priority_options_raw(
             c.sewing_priority_enabled,
             c.sewing_priority_threshold,
             c.sewing_priority_merge_dist,
             c.sewing_priority_ramp_frames,
             c.sewing_priority_max_frames,
         );
-        self.set_adaptive_substep_options(
+        self.set_adaptive_substep_options_raw(
             c.enable_adaptive_substep,
             c.min_substeps,
             c.max_substeps,
         );
-        self.set_auto_compensate_iterations(c.auto_compensate_iterations);
-        self.set_strain_adaptive_options(c.enable_strain_adaptive, c.strain_tolerance);
+        self.set_auto_compensate_iterations_raw(c.auto_compensate_iterations);
+        self.set_strain_adaptive_options_raw(c.enable_strain_adaptive, c.strain_tolerance);
     }
 
     /// 現在設定のハッシュ (フレーム途中変更検出用)

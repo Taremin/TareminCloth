@@ -2079,12 +2079,22 @@ mod tests {
 
         let frames = &sim.debug_recorder.frames;
         assert_eq!(frames.len(), 3);
-        assert!(frames[0].inv_mass_deltas.is_none());
-        let d1 = frames[1].inv_mass_deltas.as_ref().expect("frame 1 must record inv_mass_deltas");
+        assert!(!frames[0].commands.iter().any(|c| matches!(
+            c,
+            crate::replay_types::SimCommand::SetVertexInvMasses { .. }
+        )));
+        let inv_cmd = frames[1].commands.iter().find_map(|c| match c {
+            crate::replay_types::SimCommand::SetVertexInvMasses { entries } => Some(entries),
+            _ => None,
+        });
+        let d1 = inv_cmd.expect("frame 1 must record SetVertexInvMasses command");
         assert_eq!(d1.len(), 1);
         assert_eq!(d1[0].vertex_idx, 2);
         assert!((d1[0].inv_mass - 3.0).abs() < 1e-6);
-        assert!(frames[2].inv_mass_deltas.is_none());
+        assert!(!frames[2].commands.iter().any(|c| matches!(
+            c,
+            crate::replay_types::SimCommand::SetVertexInvMasses { .. }
+        )));
     }
 
     #[test]

@@ -59,6 +59,9 @@ python tools/audit_protocol.py --check
 # 関数引数安全規約監査（キーワード専用引数・ブールトラップ検知・Blender不要）
 python tools/audit_function_args.py --check
 
+# リプレイ網羅性静的監査（PyO3ミューテータ・dispatch録画ガード・Python engine AST呼び出しの漏れ検知・Blender不要）
+python tools/audit_replay_coverage.py --check
+
 # または現在の環境上で直接実行
 python -m unittest tests/core/test_mesh_analysis.py
 python -m unittest tests/core/test_mesh_renderer.py
@@ -155,9 +158,10 @@ sim.save_profile_trace("scratch/trace.json")  # chrome://tracing で開ける
 | `check-protocol` | Python-Rust-wgpu間のパラメータ定義・型・孤立を4層突合監査 | `python -m taremin_cloth.log_tools check-protocol`<br>`python tools/audit_protocol.py --check` |
 | `audit_i18n` | UI/プロパティの description・name・選択肢の未翻訳およびデッドキーをAST解析で完全監査 | `python tools/audit_i18n.py`<br>`python tools/audit_i18n.py --check` |
 | `audit_args` | 関数の引数順序ミス防止・ブールトラップ・キーワード専用引数規約をAST解析で監査 | `python tools/audit_function_args.py`<br>`python tools/audit_function_args.py --check` |
+| `audit_replay` | PyO3ミューテータ・`dispatch.rs`・Python側呼び出しの記録抜けを静的AST監査 | `python tools/audit_replay_coverage.py --check` |
 
 > [!TIP]
-> **スパース記録 (2階層ロギング)**: `sim.set_debug_recording_options(full_stride=5, ring_size=3, lookahead=2, enable_triggers=True)` で間引きフル保存+トリガー時文脈復元。スタブ区間は座標なし (`inspect` はstats表示、`render/check/export-obj` は近傍フルを案内、`replay_range/replay_until` は入力連続性を保ちフル区間のみ比較)。スパース形式のファイルは `version: 3` で識別される。
+> **スパース記録 (2階層ロギング)**: `sim.set_debug_recording_options(full_stride=5, ring_size=3, lookahead=2, enable_triggers=True)` で間引きフル保存+トリガー時文脈復元。スタブ区間は `checkpoint`（座標・状態スナップショット）を省略し `commands` と `stats` のみを記録する (`inspect` はstats表示、`render/check/export-obj` は近傍フルを案内、`replay_range/replay_until/slice_debug_log` は `Header.initial_checkpoint` または最寄りのフル `SimCheckpoint` からコマンド列を逐次再生して入力連続性を保つ)。デバッグログは v4 Command Log × Checkpoint 形式（`version: 4` の `Header` + `Asset` + `Frame`）で保存される。
 >
 > [!TIP]
 > **grab解放後の残存貫通の切り分け**: `watch --stop-on intersections --require-release --persist 5` で解放後の持続貫通を特定し、`audit-cache` でキャッシュ起因かを判定する (grab中の瞬間貫通は除外される)。

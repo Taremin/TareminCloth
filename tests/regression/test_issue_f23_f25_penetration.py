@@ -2,7 +2,12 @@ import os
 import tempfile
 import unittest
 import numpy as np
-from taremin_cloth.replayer import ClothReplayer, get_frame
+from taremin_cloth.replayer import (
+    ClothReplayer,
+    frame_positions,
+    frame_velocities,
+    get_frame,
+)
 from taremin_cloth.analysis import find_triangle_intersections
 
 
@@ -69,8 +74,8 @@ class TestColliderCollisionPenetrationReplay(unittest.TestCase):
         Frame 24で100m/s超の射出が発生し、Frame 25で布同士の面交差（突き抜け）が発生することを確認
         """
         f23 = get_frame(self.data_path, 23)
-        p23 = np.array(f23["positions"], dtype=np.float32).reshape(-1, 3)
-        v23 = np.array(f23["velocities"], dtype=np.float32).reshape(-1, 3)
+        p23 = frame_positions(f23)
+        v23 = frame_velocities(f23)
 
         # Frame 23時点では布間交差ゼロであることを確認
         init_cross = self.count_cross_sheet_intersections(p23)
@@ -122,8 +127,8 @@ class TestColliderCollisionPenetrationReplay(unittest.TestCase):
         激突後のFrame 25においても布間交差（突き抜け）が完全にゼロ（0組）になることを保証
         """
         f23 = get_frame(self.data_path, 23)
-        p23 = np.array(f23["positions"], dtype=np.float32).reshape(-1, 3)
-        v23 = np.array(f23["velocities"], dtype=np.float32).reshape(-1, 3)
+        p23 = frame_positions(f23)
+        v23 = frame_velocities(f23)
 
         sim = self.replayer.create_simulator(p23)
         sim.set_positions_and_velocities(p23, v23)

@@ -91,25 +91,32 @@ class TestDebugRecorder(unittest.TestCase):
         with gzip.open(saved_path, "rt", encoding="utf-8") as f:
             lines = [json.loads(line) for line in f if line.strip()]
 
-        self.assertEqual(len(lines), 4) # 1行目: metadata, 2~4行目: frames 0..2
-        meta_rec = lines[0]
-        self.assertEqual(meta_rec["version"], 2)
-        self.assertEqual(meta_rec["metadata"]["object_name"], "TestClothMesh")
-        self.assertEqual(meta_rec["metadata"]["num_vertices"], 4)
-        self.assertEqual(meta_rec["metadata"]["num_edges"], len(meta_rec["metadata"]["edges"]))
-        self.assertEqual(meta_rec["metadata"]["num_faces"], 2)
-        self.assertIn("gravity", meta_rec["metadata"])
-        self.assertIn("self_collision_max_iterations", meta_rec["metadata"])
-        self.assertEqual(meta_rec["metadata"]["self_collision_max_iterations"], 256)
+        self.assertEqual(len(lines), 4) # 1行目: header, 2~4行目: frames 0..2
+        header_rec = lines[0]
+        self.assertEqual(header_rec["record_type"], "header")
+        self.assertEqual(header_rec["version"], 4)
+        init_spec = header_rec["init_spec"]
+        init_cp = header_rec["initial_checkpoint"]
+        self.assertEqual(init_spec["object_name"], "TestClothMesh")
+        self.assertEqual(len(init_spec["positions"]), 4)
+        self.assertEqual(len(init_spec["edges"]), len(header_rec["mesh_edges"]))
+        self.assertEqual(len(init_spec["faces"]), 2)
+        self.assertIn("gravity", init_cp["config"])
+        self.assertIn("self_collision_max_iterations", init_cp["config"])
+        self.assertEqual(init_cp["config"]["self_collision_max_iterations"], 256)
 
         # 各フレームの構造検証
-        for idx, frame_rec in enumerate(lines[1:]):
-            frame = frame_rec
+        for idx, frame in enumerate(lines[1:]):
+            self.assertEqual(frame["record_type"], "frame")
             self.assertEqual(frame["frame_index"], idx)
-            self.assertAlmostEqual(frame["dt"], 1.0 / 60.0, places=5)
-            self.assertEqual(frame["substeps"], 10)
-            self.assertEqual(len(frame["positions"]), 4)
-            self.assertEqual(len(frame["velocities"]), 4)
+            step_cmds = [c for c in frame["commands"] if c.get("cmd") == "step"]
+            self.assertEqual(len(step_cmds), 1)
+            self.assertAlmostEqual(step_cmds[0]["dt"], 1.0 / 60.0, places=5)
+            self.assertEqual(step_cmds[0]["substeps"], 10)
+            cp = frame["checkpoint"]
+            self.assertIsNotNone(cp)
+            self.assertEqual(len(cp["positions"]), 4)
+            self.assertEqual(len(cp["velocities"]), 4)
             self.assertIn("stats", frame)
             stats = frame["stats"]
             self.assertFalse(stats["has_nan_or_inf"])

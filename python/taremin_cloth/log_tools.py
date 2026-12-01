@@ -48,8 +48,6 @@ def cmd_inspect(args: argparse.Namespace) -> None:
     if cfg is not None:
         print(f" SimConfig: coupled={cfg.get('coupled_mode')} interval={cfg.get('substep_interval')} "
               f"pair_cache={cfg.get('enable_pair_cache')} max_pairs={cfg.get('pair_max_pairs')}")
-    else:
-        print(f" SimConfig: (旧ログ: configなし、個別フィールドのみ)")
     print(f"--------------------------------------------------")
 
     prev_pos = None
@@ -64,12 +62,10 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         frame_count += 1
         f_idx = frame["frame_index"]
         stats = frame.get("stats", {})
-        has_full = replayer.frame_has_positions(frame)
+        pos = replayer.frame_positions(frame)
+        has_full = pos is not None
         if has_full:
             full_count += 1
-            pos = np.array(frame["positions"], dtype=np.float32).reshape((-1, 3))
-        else:
-            pos = None
 
         has_nan = stats.get("has_nan_or_inf", False)
         max_vel = stats.get("max_velocity", 0.0)
@@ -78,7 +74,10 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         ee_c = int(stats.get("ee_count", 0))
         strain = float(stats.get("max_strain", 0.0))
         chash = stats.get("config_hash", 0)
-        hash_changed = prev_hash is not None and chash != 0 and prev_hash != 0 and chash != prev_hash
+        hash_changed = (
+            (prev_hash is not None and chash != 0 and prev_hash != 0 and chash != prev_hash)
+            or any(c.get("cmd") == "apply_config" for c in (frame.get("commands") or []))
+        )
 
         # 変位の計算 (スタブはstatsの記録値を採用)
         disp_mm = 0.0
@@ -97,8 +96,9 @@ def cmd_inspect(args: argparse.Namespace) -> None:
         # 異常フラグ
         is_spike = disp_mm > args.disp_threshold
         is_high_vel = max_vel > args.vel_threshold
-        num_pins = len(frame.get("pins", []))
-        num_cols = len(frame.get("colliders", []))
+        num_pins = len(replayer.frame_pins(frame))
+        cp = frame.get("checkpoint") or {}
+        num_cols = len(cp.get("primitive_colliders") or []) + (1 if cp.get("mesh_collider_asset") else 0)
 
         if has_nan or is_spike or is_high_vel or vt_sat or hash_changed:
             flags = []
@@ -132,37 +132,24 @@ def cmd_inspect(args: argparse.Namespace) -> None:
 
 
 def cmd_slice(args: argparse.Namespace) -> None:
-    """指定フレーム区間を切り出して新しい極小ログを作成"""
+    """指定フレーム区間を切り出して新しい自己完結 v4 ログを作成"""
     log_path = args.log_file
     out_path = args.output
-    start_f = args.start
-    end_f = args.end
+    start_f = int(args.start)
+    end_f = int(args.end)
 
-    meta = replayer.read_metadata(log_path)
-    sliced_frames = []
+    try:
+        import taremin_cloth_core
+    except ImportError:
+        from . import taremin_cloth_core
 
-    for f in replayer.iter_frames(log_path):
-        idx = f["frame_index"]
-        if start_f <= idx <= end_f:
-            sliced_frames.append(f)
-
-    if not sliced_frames:
-        print(f"エラー: 指定された範囲 (Frame {start_f}〜{end_f}) にフレームが見つかりませんでした。")
+    try:
+        count = taremin_cloth_core.slice_debug_log(log_path, max(0, start_f), max(0, end_f), out_path)
+    except Exception as e:
+        print(f"エラー: スライスに失敗しました: {e}")
         sys.exit(1)
 
-    os.makedirs(os.path.dirname(os.path.abspath(out_path)), exist_ok=True)
-    with gzip.open(out_path, "wt", encoding="utf-8") as out_f:
-        meta_rec = {
-            "record_type": "metadata",
-            "version": 2,
-            "created_at": "sliced",
-            "metadata": meta,
-        }
-        out_f.write(json.dumps(meta_rec) + "\n")
-        for f in sliced_frames:
-            out_f.write(json.dumps(f) + "\n")
-
-    print(f"スライス完了: Frame {start_f}〜{end_f} ({len(sliced_frames)} frames) -> {out_path}")
+    print(f"スライス完了: Frame {start_f}〜{end_f} ({count} frames) -> {out_path}")
 
 
 def cmd_make_test(args: argparse.Namespace) -> None:
@@ -223,7 +210,7 @@ class TestIssueFrame{target_f}(unittest.TestCase):
     def test_reproduce_and_verify(self):
         """Frame {start_f} から {target_f} を再実行し、挙動と貫通を検証"""
         results = self.replayer.replay_range(
-            start_frame_idx={start_f},
+            start_frame_idx=None,
             end_frame_idx={target_f},
             compare=True
         )
@@ -296,6 +283,7 @@ def cmd_render(args: argparse.Namespace) -> None:
     out_path = args.output
 
     meta = replayer.read_metadata(log_path)
+    assets = replayer.read_assets(log_path)
     faces = np.array(meta.get("faces", []), dtype=np.uint32)
 
     sewing_springs = None
@@ -371,7 +359,8 @@ def cmd_render(args: argparse.Namespace) -> None:
         draw_sewing_springs = None
 
     def prepare_frame_data(frame_obj):
-        p = np.array(frame_obj["positions"], dtype=np.float32).reshape((-1, 3))
+        p = replayer.frame_positions(frame_obj)
+        cp = frame_obj.get("checkpoint") or {}
 
         vc = None
         fc = None
@@ -382,18 +371,33 @@ def cmd_render(args: argparse.Namespace) -> None:
 
         c_tris = None
         if not no_colliders:
-            c_tris = mesh_renderer.convert_colliders_to_mesh(frame_obj.get("colliders", []))
+            col_dicts = replayer.frame_colliders_for_render(frame_obj, assets=assets)
+            c_tris = mesh_renderer.convert_colliders_to_mesh(col_dicts)
 
         lines = None
         if show_sdf_bbox:
-            b_infos = meta.get("bone_infos", [])
-            b_trans = frame_obj.get("bone_transforms", [])
-            if b_infos and b_trans:
-                lines = mesh_renderer.generate_sdf_bbox_lines(b_infos, b_trans)
+            bsdf_id = cp.get("bone_sdf_asset")
+            dyn_id = cp.get("dynamic_bone_sdf_asset")
+            bt = cp.get("bone_transforms") or {}
+            raw_infos = []
+            if bsdf_id and bsdf_id in assets:
+                raw_infos = assets[bsdf_id].get("bone_infos") or []
+            elif dyn_id and dyn_id in assets:
+                raw_infos = (assets[dyn_id].get("setup") or {}).get("bone_infos") or []
+            if raw_infos and bt:
+                b_infos = []
+                for r in raw_infos:
+                    if isinstance(r, dict):
+                        b_infos.append({{"aabb_min": (r.get("aabb_min") or [0, 0, 0])[:3], "aabb_max": (r.get("aabb_max") or [0, 0, 0])[:3]}})
+                    else:
+                        b_infos.append({{"aabb_min": r[0:3], "aabb_max": r[4:7]}})
+                b_trans = [{"world_matrix": m} for m in (bt.get("world") or [])]
+                if b_infos and b_trans:
+                    lines = mesh_renderer.generate_sdf_bbox_lines(b_infos, b_trans)
 
         if color_by == "velocity":
-            vels = frame_obj.get("velocities")
-            if vels:
+            vels = replayer.frame_velocities(frame_obj)
+            if vels is not None and len(vels) > 0:
                 vc = mesh_renderer.compute_velocity_colors(vels, vmax=vel_max)
         elif color_by == "strain":
             edg = meta.get("edges")
@@ -417,10 +421,7 @@ def cmd_render(args: argparse.Namespace) -> None:
             ov_lines = overlay["lines"]
             if ov_lines is not None:
                 lines = ov_lines if lines is None else np.vstack([lines, ov_lines])
-            has_prim_col = (not no_colliders) and any(
-                c.get("type") in ("sphere", "capsule", "plane")
-                for c in frame_obj.get("colliders", [])
-            )
+            has_prim_col = (not no_colliders) and len(cp.get("primitive_colliders") or []) > 0
             isect_info = {
                 "self_pairs": len(overlay["self_pairs"]),
                 "self_faces": len(overlay["self_faces"]),
@@ -577,7 +578,7 @@ def cmd_render_coloring(args: argparse.Namespace) -> None:
         print("エラー: ログ内にフル座標フレームが見つかりません。")
         sys.exit(1)
 
-    positions = np.array(frame["positions"], dtype=np.float32).reshape((-1, 3))
+    positions = replayer.frame_positions(frame)
 
     if c_type == "sewing":
         edges = meta.get("sewing_springs", [])
@@ -698,7 +699,7 @@ def cmd_check_intersections(args: argparse.Namespace) -> None:
         print(f"エラー: Frame {target_f} はスタブ (座標なし) です。近傍フル: Frame {near}。")
         sys.exit(1)
 
-    pos = np.array(frame["positions"], dtype=np.float32).reshape((-1, 3))
+    pos = replayer.frame_positions(frame)
     sew_raw = meta.get("sewing_springs")
     include_sewn = getattr(args, "include_sewn_adjacent", False)
     sew_arr = np.array(sew_raw, dtype=np.uint32) if (sew_raw and not include_sewn) else None
@@ -713,7 +714,10 @@ def cmd_check_intersections(args: argparse.Namespace) -> None:
             print(f"   ... and {len(pairs) - 20} more pairs")
 
     if getattr(args, "with_colliders", False):
-        c_tris = mesh_renderer.convert_colliders_to_mesh(frame.get("colliders", []))
+        assets = replayer.read_assets(log_path)
+        c_tris = mesh_renderer.convert_colliders_to_mesh(
+            replayer.frame_colliders_for_render(frame, assets=assets)
+        )
         if c_tris is not None and len(c_tris) > 0:
             col_pairs, _ = analysis.find_mesh_collider_intersections(pos, faces, c_tris)
         else:
@@ -744,7 +748,7 @@ def cmd_export_obj(args: argparse.Namespace) -> None:
         print(f"エラー: Frame {target_f} はスタブ (座標なし) です。近傍フル: Frame {near}。")
         sys.exit(1)
 
-    pos = np.array(frame["positions"], dtype=np.float32).reshape((-1, 3))
+    pos = replayer.frame_positions(frame)
     os.makedirs(os.path.dirname(os.path.abspath(out_path)) or ".", exist_ok=True)
     analysis.export_obj(out_path, pos, faces)
     print(f"OBJエクスポート完了: Frame {target_f} -> {out_path}")
@@ -791,8 +795,8 @@ def cmd_diff(args: argparse.Namespace) -> None:
     exceeded_count = 0
 
     for f_idx in cmp_frames:
-        p1 = np.array(frames1[f_idx]["positions"], dtype=np.float32).reshape((-1, 3))
-        p2 = np.array(frames2[f_idx]["positions"], dtype=np.float32).reshape((-1, 3))
+        p1 = replayer.frame_positions(frames1[f_idx])
+        p2 = replayer.frame_positions(frames2[f_idx])
 
         if p1.shape != p2.shape:
             print(f"エラー: 頂点形状が不一致です: {p1.shape} vs {p2.shape}")
@@ -960,32 +964,31 @@ def cmd_audit_pairs(args: argparse.Namespace) -> None:
         print("エラー: 対象区間にスタブが含まれます。フル区間で実行してください。")
         sys.exit(1)
 
-    cfg = meta.get("config") if isinstance(meta.get("config"), dict) else {}
+    cfg = replayer.config_at_frame(log_path, meta, target_f)
     thickness = float(meta.get("thickness", 0.005))
-    safety = float(cfg.get("pair_safety_margin", meta.get("pair_cache_safety_margin", 0.005)))
-    hscale = float(cfg.get("pair_horizon_scale", meta.get("pair_cache_horizon_scale", 1.3)))
-    hmax = float(cfg.get("pair_max_horizon", meta.get("pair_cache_max_horizon", 0.02)))
-    margin_mode = int(cfg.get("pair_margin_mode", 1 if meta.get("pair_cache_margin_mode", "AUTO") != "FIXED" else 0))
-    if isinstance(meta.get("pair_cache_margin_mode"), int):
-        margin_mode = int(meta.get("pair_cache_margin_mode", 1))
-    max_pairs = int(cfg.get("pair_max_pairs", meta.get("pair_cache_max_pairs", 65536)))
+    safety = float(cfg.get("pair_safety_margin", 0.005))
+    hscale = float(cfg.get("pair_horizon_scale", 1.3))
+    hmax = float(cfg.get("pair_max_horizon", 0.02))
+    margin_mode = int(cfg.get("pair_margin_mode", 1))
+    max_pairs = int(cfg.get("pair_max_pairs", 65536))
 
     print(f"フレーム {target_f - 1} -> {target_f} をリプレイしてペアを読戻しています...")
     rp = replayer.ClothReplayer(log_path)
     rp.replay_range(target_f - 1, target_f, compare=False, force_enable_pair_cache=True)
     pairs = rp.get_active_pairs()
 
-    prev_pos = np.array(f_prev["positions"], dtype=np.float64).reshape((-1, 3))
-    prev_vel = np.array(f_prev.get("velocities", []), dtype=np.float64).reshape((-1, 3)) \
-        if len(f_prev.get("velocities", [])) > 0 else None
-    curr_pos = np.array(f_curr["positions"], dtype=np.float64).reshape((-1, 3))
+    prev_pos = replayer.frame_positions(f_prev).astype(np.float64)
+    prev_vel_f32 = replayer.frame_velocities(f_prev)
+    prev_vel = prev_vel_f32.astype(np.float64) if (prev_vel_f32 is not None and len(prev_vel_f32) > 0) else None
+    curr_pos = replayer.frame_positions(f_curr).astype(np.float64)
+    dt_val, _ = replayer.frame_step_params(f_curr)
 
     rep = pa.audit_frame(
         prev_pos, prev_vel, curr_pos,
         pairs["vt_pairs"], pairs["ee_pairs"],
         pairs["vt_count"], pairs["ee_count"],
         faces, edges, rest_arr, thickness, safety, hscale, hmax,
-        margin_mode, float(f_curr.get("dt", 1.0 / 60.0)), max_pairs, max_pairs,
+        margin_mode, dt_val, max_pairs, max_pairs,
     )
     print(pa.format_report(rep))
 
@@ -1017,7 +1020,7 @@ def cmd_audit_cache(args: argparse.Namespace) -> None:
     if f_target is None or not replayer.frame_has_positions(f_target):
         print(f"エラー: Frame {target_f} がフル座標で存在しません。")
         sys.exit(1)
-    log_pos = np.array(f_target["positions"], dtype=np.float32).reshape((-1, 3))
+    log_pos = replayer.frame_positions(f_target)
     n_log = len(ana.find_triangle_intersections(log_pos, faces))
 
     outcomes = {}
@@ -1091,25 +1094,14 @@ def cmd_profile(args: argparse.Namespace) -> None:
     if not ok:
         print("TIMESTAMP_QUERY非対応のためGPU内訳は取得できません（壁時計のみ）。")
 
-    out_pos = np.zeros(rp.num_vertices * 3, dtype=np.float32)
-    prev_fdata = start_frame
-    prev_replay_pos = init_pos.copy()
     wall_ms = []
     for f_idx in range(start_f + 1, target_f + 1):
         if f_idx not in frames:
             break
-        fdata = frames[f_idx]
-        dt = float(fdata.get("dt", 1.0 / 60.0))
-        substeps = int(fdata.get("substeps", 10))
-        rp.prepare_step(
-            fdata, prev_frame_data=prev_fdata, prev_positions=prev_replay_pos
-        )
         t0 = time.perf_counter()
-        rp.sim.step(dt=dt, substeps=substeps)
+        rp.session.step_frame(f_idx)
         wall_ms.append((time.perf_counter() - t0) * 1000.0)
-        rp.sim.get_positions(out_pos)
-        prev_replay_pos = out_pos.reshape((-1, 3)).copy()
-        prev_fdata = fdata
+        _ = rp.session.get_positions()
 
     if wall_ms:
         print(f"wall: frames={len(wall_ms)} avg={sum(wall_ms)/len(wall_ms):.3f}ms "
@@ -1162,8 +1154,8 @@ def cmd_audit(args: argparse.Namespace) -> None:
     print("-" * 70)
     exceeded = 0
     for f_idx in cmp_frames:
-        pc = np.array(frames_c[f_idx]["positions"], dtype=np.float32).reshape((-1, 3))
-        pd = np.array(frames_d[f_idx]["positions"], dtype=np.float32).reshape((-1, 3))
+        pc = replayer.frame_positions(frames_c[f_idx])
+        pd = replayer.frame_positions(frames_d[f_idx])
         max_d = float(np.max(np.linalg.norm(pc - pd, axis=1)) * 1000.0)
         # 交差数は重いためサンプリング: --with-intersections時のみ
         if args.with_intersections:

@@ -97,16 +97,21 @@ class TestSparseRecording(unittest.TestCase):
         self.assertEqual(stubs, 4)
         with gzip.open(lp, "rt", encoding="utf-8") as f:
             lines = [json.loads(l) for l in f if l.strip()]
-        self.assertEqual(lines[0].get("version"), 3)
-        for rec in lines[1:]:
+        self.assertEqual(lines[0].get("record_type"), "header")
+        self.assertEqual(lines[0].get("version"), 4)
+        frames = [rec for rec in lines[1:] if rec.get("record_type") == "frame"]
+        for rec in frames:
             if rec["frame_index"] % 3 == 0:
-                self.assertTrue(len(rec["positions"]) > 0)
+                self.assertTrue(self.rp.frame_has_positions(rec))
+                self.assertTrue(len(rec["checkpoint"]["positions"]) > 0)
             else:
-                self.assertEqual(rec["positions"], [])
-                self.assertEqual(rec["velocities"], [])
-                # スタブでも入力とstatsは保持
+                self.assertFalse(self.rp.frame_has_positions(rec))
+                self.assertIsNone(rec.get("checkpoint"))
+                # スタブでもコマンド列とstatsは保持
                 self.assertIn("stats", rec)
-                self.assertIn("dt", rec)
+                step_cmds = [c for c in rec.get("commands", []) if c.get("cmd") == "step"]
+                self.assertTrue(len(step_cmds) >= 1)
+                self.assertIn("dt", step_cmds[0])
 
     def test_sparse_file_size_smaller(self):
         lp_full, _ = self._record(stride=1)
@@ -159,8 +164,10 @@ class TestSparseRecording(unittest.TestCase):
         sim.stop_debug_recording()
         frames = {f["frame_index"]: f for f in self.rp.iter_frames(lp)}
         # frame 3 のトリガーで ring(1,2) が復元されていること
-        self.assertTrue(len(frames[1]["positions"]) > 0)
-        self.assertTrue(len(frames[2]["positions"]) > 0)
+        self.assertTrue(self.rp.frame_has_positions(frames[1]))
+        self.assertTrue(len(self.rp.frame_positions(frames[1])) > 0)
+        self.assertTrue(self.rp.frame_has_positions(frames[2]))
+        self.assertTrue(len(self.rp.frame_positions(frames[2])) > 0)
 
     def test_inspect_handles_sparse(self):
         import argparse
