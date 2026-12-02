@@ -1,6 +1,6 @@
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{mpsc, Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -8,6 +8,13 @@ use std::time::{Duration, Instant};
 use crate::protocol::{GuiCommand, GuiResponse};
 
 const MAX_IPC_PAYLOAD_BYTES: usize = 128 * 1024 * 1024;
+const IPC_APPLY_POSE_TIMEOUT_SECS: u64 = 30;
+const IPC_INIT_SCENE_TIMEOUT_SECS: u64 = 60;
+const IPC_STEP_TIMEOUT_SECS: u64 = 30;
+
+fn ipc_command_timeout(base_secs: u64, scale: u32) -> Duration {
+    Duration::from_secs(base_secs.saturating_mul(scale.max(1) as u64))
+}
 
 /// GUIメインスレッドとサーバー間で共有されるシミュレーション状態
 #[derive(Clone, Debug, Default)]
@@ -46,6 +53,7 @@ pub struct TcpServerHandle {
     pub shared_state: Arc<RwLock<SharedSimState>>,
     pub task_rx: mpsc::Receiver<MainThreadTask>,
     shutdown: Arc<AtomicBool>,
+    timeout_scale: Arc<AtomicU32>,
     thread: Option<thread::JoinHandle<()>>,
 }
 
@@ -57,6 +65,7 @@ impl TcpServerHandle {
             shared_state: Arc::new(RwLock::new(SharedSimState::default())),
             task_rx,
             shutdown: Arc::new(AtomicBool::new(false)),
+            timeout_scale: Arc::new(AtomicU32::new(1)),
             thread: None,
         }
     }
@@ -68,19 +77,27 @@ impl TcpServerHandle {
         let shared_state = Arc::new(RwLock::new(SharedSimState::default()));
         let (task_tx, task_rx) = mpsc::channel();
         let shutdown = Arc::new(AtomicBool::new(false));
+        let timeout_scale = Arc::new(AtomicU32::new(1));
 
         let state_clone = Arc::clone(&shared_state);
         let shutdown_clone = Arc::clone(&shutdown);
+        let scale_clone = Arc::clone(&timeout_scale);
         let thread = thread::spawn(move || {
-            server_loop(listener, state_clone, task_tx, shutdown_clone);
+            server_loop(listener, state_clone, task_tx, shutdown_clone, scale_clone);
         });
 
         Ok(Self {
             shared_state,
             task_rx,
             shutdown,
+            timeout_scale,
             thread: Some(thread),
         })
+    }
+
+    /// ソフトウェアGPU等の低速環境向けにIPC待機タイムアウト倍率を設定する
+    pub fn set_timeout_scale(&self, scale: u32) {
+        self.timeout_scale.store(scale.max(1), Ordering::Relaxed);
     }
 
     pub fn stop(&mut self) {
@@ -97,6 +114,7 @@ fn server_loop(
     shared_state: Arc<RwLock<SharedSimState>>,
     task_tx: mpsc::Sender<MainThreadTask>,
     shutdown: Arc<AtomicBool>,
+    timeout_scale: Arc<AtomicU32>,
 ) {
     let mut active_stream: Option<TcpStream> = None;
     let mut read_buf = Vec::with_capacity(65536);
@@ -181,7 +199,7 @@ fn server_loop(
 
                 match cmd_result {
                     Ok(cmd) => {
-                        handle_command(cmd, stream, &shared_state, &task_tx);
+                        handle_command(cmd, stream, &shared_state, &task_tx, &timeout_scale);
                     }
                     Err(e) => {
                         log::error!("[Server] JSON parse error: {}", e);
@@ -201,7 +219,9 @@ fn handle_command(
     stream: &mut TcpStream,
     shared_state: &Arc<RwLock<SharedSimState>>,
     task_tx: &mpsc::Sender<MainThreadTask>,
+    timeout_scale: &Arc<AtomicU32>,
 ) {
+    let scale = timeout_scale.load(Ordering::Relaxed);
     match cmd {
         GuiCommand::GetStatus => {
             let state = shared_state.read().unwrap();
@@ -234,11 +254,13 @@ fn handle_command(
                 let resp = GuiResponse::Error { message: format!("Task send error: {}", e) };
                 let _ = send_response(stream, &resp);
             } else {
-                match rx.recv_timeout(Duration::from_secs(10)) {
+                let timeout = ipc_command_timeout(IPC_APPLY_POSE_TIMEOUT_SECS, scale);
+                match rx.recv_timeout(timeout) {
                     Ok(resp) => {
                         let _ = send_response(stream, &resp);
                     }
                     Err(e) => {
+                        log::warn!("[Server] {} timed out after {:?}: {}", "ApplyPose", timeout, e);
                         let resp = GuiResponse::Error { message: format!("ApplyPose timeout: {}", e) };
                         let _ = send_response(stream, &resp);
                     }
@@ -251,11 +273,13 @@ fn handle_command(
                 let resp = GuiResponse::Error { message: format!("Task send error: {}", e) };
                 let _ = send_response(stream, &resp);
             } else {
-                match rx.recv_timeout(Duration::from_secs(30)) {
+                let timeout = ipc_command_timeout(IPC_INIT_SCENE_TIMEOUT_SECS, scale);
+                match rx.recv_timeout(timeout) {
                     Ok(resp) => {
                         let _ = send_response(stream, &resp);
                     }
                     Err(e) => {
+                        log::warn!("[Server] {} timed out after {:?}: {}", "InitScene", timeout, e);
                         let resp = GuiResponse::Error { message: format!("InitScene timeout: {}", e) };
                         let _ = send_response(stream, &resp);
                     }
@@ -268,11 +292,13 @@ fn handle_command(
                 let resp = GuiResponse::Error { message: format!("Task send error: {}", e) };
                 let _ = send_response(stream, &resp);
             } else {
-                match rx.recv_timeout(Duration::from_secs(5)) {
+                let timeout = ipc_command_timeout(IPC_STEP_TIMEOUT_SECS, scale);
+                match rx.recv_timeout(timeout) {
                     Ok(resp) => {
                         let _ = send_response(stream, &resp);
                     }
                     Err(e) => {
+                        log::warn!("[Server] {} timed out after {:?}: {}", "Step", timeout, e);
                         let resp = GuiResponse::Error { message: format!("Step timeout: {}", e) };
                         let _ = send_response(stream, &resp);
                     }
@@ -395,5 +421,13 @@ mod tests {
             }
             other => panic!("Unexpected response variant: {:?}", other),
         }
+    }
+
+    #[test]
+    fn ipc_command_timeout_scales_safely() {
+        assert_eq!(ipc_command_timeout(30, 0), Duration::from_secs(30));
+        assert_eq!(ipc_command_timeout(30, 1), Duration::from_secs(30));
+        assert_eq!(ipc_command_timeout(30, 3), Duration::from_secs(90));
+        assert_eq!(ipc_command_timeout(60, 3), Duration::from_secs(180));
     }
 }

@@ -39,6 +39,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut port = 9055u16;
     let mut headless = false;
+    let mut start_paused = false;
     let mut initial_demo = DemoSceneType::SphereDraping;
 
     let args: Vec<String> = env::args().collect();
@@ -55,6 +56,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             "--headless" => {
                 headless = true;
+            }
+            "--paused" => {
+                start_paused = true;
             }
             "--demo" | "-d" => {
                 if i + 1 < args.len() {
@@ -86,7 +90,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     if headless {
         log::info!("[Headless] Running in headless server mode on {}", bind_addr);
-        run_headless_loop(server_handle)?;
+        run_headless_loop(server_handle, start_paused)?;
     } else {
         log::info!("[GUI] Launching GUI window with initial demo: {:?}", initial_demo);
         let event_loop = EventLoop::new()?;
@@ -104,8 +108,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 }
 
 /// ヘッドレスサーバーモード（ウィンドウなし・テストおよびバッチ処理用）
-fn run_headless_loop(server: TcpServerHandle) -> Result<(), Box<dyn std::error::Error>> {
+fn run_headless_loop(server: TcpServerHandle, start_paused: bool) -> Result<(), Box<dyn std::error::Error>> {
     let gpu_context = GpuContext::get_or_init()?;
+    if gpu_context.is_software_adapter() {
+        server.set_timeout_scale(3);
+        log::info!("[Headless] Software GPU detected; IPC command timeout scale set to 3x");
+    }
     let mut simulator: Option<GpuClothSimulator> = None;
     let mut is_running = false;
     let mut frame_seq = 0u64;
@@ -162,13 +170,14 @@ fn run_headless_loop(server: TcpServerHandle) -> Result<(), Box<dyn std::error::
                     last_coords = data.positions.clone();
 
                     simulator = Some(sim);
-                    is_running = true;
+                    let should_run = !start_paused;
+                    is_running = should_run;
                     frame_seq = 0;
 
                     if let Ok(mut state) = server.shared_state.write() {
                         state.num_vertices = data.positions.len() as u32;
                         state.latest_coords = data.positions;
-                        state.is_running = true;
+                        state.is_running = should_run;
                         state.frame_seq = 0;
                     }
                     log::info!("[Headless] InitScene completed successfully (colliders: {}, mesh_tris: {}, bone_sdf: {})", data.colliders.len(), data.mesh_triangles.len(), data.bone_sdf.is_some());
@@ -277,8 +286,9 @@ fn run_headless_loop(server: TcpServerHandle) -> Result<(), Box<dyn std::error::
             }
         }
 
-        // 継続物理ステップ
-        if is_running {
+        // 継続物理ステップ（クライアント接続中のみ実行）
+        let is_conn = server.shared_state.read().map(|s| s.is_connected).unwrap_or(false);
+        if is_running && is_conn {
             if let Some(ref mut sim) = simulator {
                 let t0 = std::time::Instant::now();
                 sim.step(current_dt, current_substeps);
@@ -287,7 +297,6 @@ fn run_headless_loop(server: TcpServerHandle) -> Result<(), Box<dyn std::error::
 
                 let need_priority = sim.sewing_priority_enabled && sim.sewing_priority_scale() < 1.0;
                 let need_priority_readback = need_priority && !sim.sewing_priority_state().0;
-                let is_conn = server.shared_state.read().map(|s| s.is_connected).unwrap_or(false);
 
                 if is_conn || need_priority_readback {
                     let mut coords = vec![0.0f32; sim.num_vertices as usize * 3];

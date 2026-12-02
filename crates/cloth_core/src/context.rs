@@ -82,6 +82,17 @@ fn format_device_type(d: wgpu::DeviceType) -> String {
     }
 }
 
+/// アダプタ種別・アダプタ名からソフトウェアGPU（WARP/Lavapipe等）か判定する
+fn is_software_adapter_fields(device_type: wgpu::DeviceType, name: &str) -> bool {
+    if device_type == wgpu::DeviceType::Cpu {
+        return true;
+    }
+    let lower = name.to_ascii_lowercase();
+    ["basic render", "warp", "llvmpipe", "lavapipe", "swiftshader", "software"]
+        .iter()
+        .any(|kw| lower.contains(kw))
+}
+
 fn parse_env_flag(raw: Option<&str>) -> bool {
     matches!(
         raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
@@ -490,6 +501,12 @@ impl GpuContext {
         self.adapter.get_info()
     }
 
+    /// 使用中のGPUアダプタがソフトウェアラスタライザ（WARP/Lavapipe等）かどうかを返す
+    pub fn is_software_adapter(&self) -> bool {
+        let info = self.get_adapter_info();
+        is_software_adapter_fields(info.device_type, &info.name)
+    }
+
     /// 診断用の時刻問い合わせに対応しているかを取得する
     pub fn timestamp_query_supported(&self) -> bool {
         self.device
@@ -630,5 +647,22 @@ mod tests {
         );
         assert_eq!(resolve_effective_backend_from(None, Some("   ")), None);
         assert_eq!(resolve_effective_backend_from(None, None), None);
+    }
+
+    #[test]
+    fn test_is_software_adapter_fields() {
+        assert!(is_software_adapter_fields(wgpu::DeviceType::Cpu, "Any CPU Adapter"));
+        assert!(is_software_adapter_fields(
+            wgpu::DeviceType::IntegratedGpu,
+            "Microsoft Basic Render Driver"
+        ));
+        assert!(is_software_adapter_fields(
+            wgpu::DeviceType::Other,
+            "llvmpipe (LLVM 15.0.7, 256 bits)"
+        ));
+        assert!(!is_software_adapter_fields(
+            wgpu::DeviceType::DiscreteGpu,
+            "NVIDIA GeForce RTX 4090"
+        ));
     }
 }

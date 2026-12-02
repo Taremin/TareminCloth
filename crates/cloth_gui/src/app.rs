@@ -442,6 +442,10 @@ impl GuiApp {
 
         // GpuContext の取得 (cloth_core と共通)
         let gpu_context = GpuContext::get_or_init().expect("Failed to get or init GpuContext");
+        if gpu_context.is_software_adapter() {
+            self.server.set_timeout_scale(3);
+            log::info!("[GUI] Software GPU detected; IPC command timeout scale set to 3x");
+        }
 
         // Surface の生成
         let surface = gpu_context.instance.create_surface(window.clone()).expect("Failed to create surface");
