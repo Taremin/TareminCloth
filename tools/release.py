@@ -21,7 +21,7 @@ Taremin Cloth ワンストップリリースCLIツール (tools/release.py)
 
 オプション:
   --dry-run       ファイル変更やGit操作を行わず、動作内容をシミュレーション表示
-  --skip-tests    事前テスト（cargo test, python unit test, link check）をスキップ
+  --skip-tests    事前テスト（run_tests.py --pre-push --build）をスキップ
   --no-push       Git push を行わずローカルコミット・タグ作成のみで終了
   -y, --yes       すべての確認プロンプトに 'yes' と回答（非対話実行向け）
   --check         リポジトリ内の各ファイルのバージョン整合性チェックのみ実行
@@ -416,22 +416,12 @@ def main():
     if not args.skip_tests:
         print("\n[4/6] [*] 品質検証テストの自動実行...")
         if not args.dry_run:
-            # 5-1: Rust tests
-            print("[*] Rust 単体テスト & WGSLアライメント検証を実行中 (cargo test)...")
-            run_cmd(["cargo", "test"], repo_root, "Rust 単体テスト")
-
-            # 5-2: Python tests (スタンドアロン全テストを並列実行)
-            print("[*] Python スタンドアロンテストを実行中 (python -m tools.parallel_unittest --standalone)...")
-            run_cmd([sys.executable, "-m", "tools.parallel_unittest", "--standalone"], repo_root, "Python スタンドアロンテスト")
-
-            # 5-3: Markdown Link, Mermaid & Math Check
-            print("[*] ドキュメント整合性を検証中 (check_markdown_links)...")
-            chk_script = repo_root / "tools" / "check_markdown_links.py"
-            if chk_script.exists():
-                run_cmd([sys.executable, str(chk_script), "README.md", "AGENTS.md", "docs/*.md"], repo_root, "ドキュメント整合性・リンク検証")
+            # バージョン書き換えで Cargo.toml / Cargo.lock が更新されるため --build 付きで CI 一括再現を実行
+            print("[*] Pre-Push CI 一括検証を実行中 (python run_tests.py --pre-push --build)...")
+            run_cmd([sys.executable, "run_tests.py", "--pre-push", "--build"], repo_root, "Pre-Push CI 一括検証")
             print("[+] すべての事前テストに合格しました！")
         else:
-            print("  [DRY-RUN] cargo test, python unittest, link check 実行予定")
+            print("  [DRY-RUN] python run_tests.py --pre-push --build 実行予定")
     else:
         print("\n[4/6] [*] テスト実行をスキップしました (--skip-tests)")
 

@@ -1,3 +1,4 @@
+# parallel: gpu
 """
 Taremin Cloth GUI IPC通信プロトコル自動テスト
 ヘッドレスサーバーを起動し、Python クライアントから接続して
@@ -21,12 +22,20 @@ if python_pkg_dir not in sys.path:
 if addon_root not in sys.path:
     sys.path.insert(0, addon_root)
 
+from tests import is_slow_gpu_env
 from taremin_cloth.engine.gui_client import ClothGuiClient
 
 
 class TestGuiIpc(unittest.TestCase):
     SERVER_PORT = 0
     server_process = None
+    _TIMEOUT_SCALE = 1.0
+    _CONNECT_TIMEOUT = 2.0
+    _COORDS_TIMEOUT = 3.0
+    _RECV_TIMEOUT = 30.0
+
+    def _make_client(self) -> ClothGuiClient:
+        return ClothGuiClient("127.0.0.1", self.SERVER_PORT, timeout_scale=self._TIMEOUT_SCALE)
 
     @staticmethod
     def _find_free_port() -> int:
@@ -37,6 +46,10 @@ class TestGuiIpc(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls):
+        slow_gpu = is_slow_gpu_env()
+        cls._TIMEOUT_SCALE = 6.0 if slow_gpu else 1.0
+        cls._CONNECT_TIMEOUT = 5.0 if slow_gpu else 2.0
+        cls._RECV_TIMEOUT = 60.0 if slow_gpu else 30.0
         # Standalone GUI バイナリのパスを解決 (配布レイアウト bin/ → 開発レイアウト target/)
         import sys
         exe_suffix = ".exe" if sys.platform == "win32" else ""
@@ -73,8 +86,9 @@ class TestGuiIpc(unittest.TestCase):
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
-        # ソケット接続可能になるまでポーリング待機（最大3秒）
-        deadline = time.monotonic() + 3.0
+        # ソケット接続可能になるまでポーリング待機（ソフトウェアGPU時は余裕を持たせる）
+        startup_timeout = 15.0 if slow_gpu else 3.0
+        deadline = time.monotonic() + startup_timeout
         while time.monotonic() < deadline:
             if cls.server_process.poll() is not None:
                 raise RuntimeError(
@@ -97,16 +111,16 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_01_connect_and_disconnect(self):
         """接続と切断の基本テスト"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
         self.assertTrue(client.is_connected)
         client.disconnect()
         self.assertFalse(client.is_connected)
 
     def test_02_init_scene_and_step(self):
         """メッシュ送信、ステップ実行、座標取得の統合テスト"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         # 4頂点・2三角形の正方形メッシュ
         positions = [
@@ -150,7 +164,7 @@ class TestGuiIpc(unittest.TestCase):
         }
 
         self.assertTrue(client._send_packet(data))
-        resp = client._recv_packet(timeout=30.0)
+        resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
         self.assertIsNotNone(resp)
         self.assertEqual(resp.get("type"), "Ack")
 
@@ -161,13 +175,13 @@ class TestGuiIpc(unittest.TestCase):
 
         # 最新座標の取得
         client._send_packet({"type": "GetLatestCoords"})
-        raw_resp = client._recv_packet(timeout=2.0)
+        raw_resp = client._recv_packet(timeout=self._COORDS_TIMEOUT * self._TIMEOUT_SCALE)
         print("RAW RESP:", raw_resp)
         if raw_resp and raw_resp.get("type") == "Coords":
             data = raw_resp.get("data", {})
             print("COORDS DATA positions len:", len(data.get("positions", [])))
 
-        res = client.get_latest_coords(timeout=2.0)
+        res = client.get_latest_coords(timeout=self._COORDS_TIMEOUT)
         print("get_latest_coords res:", res is not None)
         if res is None:
             time.sleep(0.1)
@@ -198,8 +212,8 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_03_collider_transfer_and_collision(self):
         """コライダー（球コライダー）を転送し、布が球の上で衝突停止することの検証"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         # (0, 0, 0.8) に自由落下頂点を配置
         positions = [[0.0, 0.0, 0.8]]
@@ -243,7 +257,7 @@ class TestGuiIpc(unittest.TestCase):
         }
 
         self.assertTrue(client._send_packet(data))
-        resp = client._recv_packet(timeout=30.0)
+        resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
         self.assertIsNotNone(resp)
         self.assertEqual(resp.get("type"), "Ack")
 
@@ -251,7 +265,7 @@ class TestGuiIpc(unittest.TestCase):
         for _ in range(30):
             client.step(dt=1.0 / 60.0, substeps=10, solver_iterations=2)
 
-        res = client.get_latest_coords(timeout=2.0)
+        res = client.get_latest_coords(timeout=self._COORDS_TIMEOUT)
         self.assertIsNotNone(res)
         seq, coords, fps, ms = res
         self.assertEqual(len(coords), 3)
@@ -267,8 +281,8 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_04_full_parameters_and_self_collision(self):
         """全物理パラメータ（剛性4種・減衰4種・重力）およびCoupled XPBD自己衝突・伸縮グループの初期化テスト"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         positions = [
             [-0.2, -0.2, 1.0],
@@ -330,7 +344,7 @@ class TestGuiIpc(unittest.TestCase):
         }
 
         self.assertTrue(client._send_packet(data))
-        resp = client._recv_packet(timeout=30.0)
+        resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
         self.assertIsNotNone(resp)
         self.assertEqual(resp.get("type"), "Ack")
 
@@ -338,7 +352,7 @@ class TestGuiIpc(unittest.TestCase):
         for _ in range(10):
             self.assertTrue(client.step(dt=1.0 / 60.0, substeps=10, solver_iterations=10))
 
-        res = client.get_latest_coords(timeout=2.0)
+        res = client.get_latest_coords(timeout=self._COORDS_TIMEOUT)
         self.assertIsNotNone(res)
         seq, coords, fps, ms = res
         self.assertEqual(len(coords), 12)
@@ -349,8 +363,8 @@ class TestGuiIpc(unittest.TestCase):
     def test_05_bone_sdf_transfer_and_collision(self):
         """BONE_SDF（3Dテクスチャ・Base64転送）と布の衝突判定テスト"""
         import base64
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         # 16x16x16 の球状SDFボリューム（半径0.4、中心[0, 0, 0]、Rg16Float形式）
         res = 16
@@ -413,7 +427,7 @@ class TestGuiIpc(unittest.TestCase):
         }
 
         self.assertTrue(client._send_packet(data))
-        resp = client._recv_packet(timeout=30.0)
+        resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
         self.assertIsNotNone(resp)
         self.assertEqual(resp.get("type"), "Ack")
 
@@ -421,7 +435,7 @@ class TestGuiIpc(unittest.TestCase):
         for _ in range(30):
             client.step(dt=1.0 / 60.0, substeps=10, solver_iterations=5)
 
-        res = client.get_latest_coords(timeout=2.0)
+        res = client.get_latest_coords(timeout=self._COORDS_TIMEOUT)
         self.assertIsNotNone(res)
         seq, coords, fps, ms = res
         self.assertEqual(len(coords), 3)
@@ -436,8 +450,8 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_06_dynamic_updates(self):
         """ボーン変換行列・伸縮グループ・動的ピン・パラメータ更新のリアルタイム送信テスト"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         positions = [[0.0, 0.0, 1.0], [0.1, 0.0, 1.0]]
         edges = [[0, 1]]
@@ -467,7 +481,7 @@ class TestGuiIpc(unittest.TestCase):
             }
         }
         self.assertTrue(client._send_packet(data))
-        self.assertIsNotNone(client._recv_packet(timeout=30.0))
+        self.assertIsNotNone(client._recv_packet(timeout=self._RECV_TIMEOUT))
 
         # 1. ボーン姿勢行列の動的更新
         bone_mats = [np.eye(4, dtype=np.float32).tolist()]
@@ -497,7 +511,7 @@ class TestGuiIpc(unittest.TestCase):
         # ステップ進行後、上向き重力 (+Z) が実際にシミュレータへ反映されて自由頂点1が上昇(z > 1.0)していることを検証
         for _ in range(10):
             self.assertTrue(client.step(dt=1.0 / 60.0, substeps=10, solver_iterations=8))
-        res = client.get_latest_coords(timeout=2.0)
+        res = client.get_latest_coords(timeout=self._COORDS_TIMEOUT)
         self.assertIsNotNone(res)
         _, coords, _, _ = res
         self.assertGreater(
@@ -509,8 +523,8 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_07_numpy_types_serialization(self):
         """NumPyスカラー型（np.float32, np.int64等）やndarrayがJSONシリアライズ可能であることの検証"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
 
         # numpy.float32 や numpy.int64、numpy.ndarray をそのままパケットデータに含める
         data = {
@@ -538,7 +552,7 @@ class TestGuiIpc(unittest.TestCase):
         }
         # エラーなく送信され、Ackが返ってくること
         self.assertTrue(client._send_packet(data))
-        resp = client._recv_packet(timeout=30.0)
+        resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
         self.assertIsNotNone(resp)
         self.assertEqual(resp.get("type"), "Ack")
 
@@ -546,8 +560,8 @@ class TestGuiIpc(unittest.TestCase):
 
     def test_08_apply_pose_reads_back_latest_gpu_coords(self):
         """GetLatestCoordsを事前に呼ばなくてもApplyPoseが最新GPU座標を同期リードバックして返すこと"""
-        client = ClothGuiClient("127.0.0.1", self.SERVER_PORT)
-        self.assertTrue(client.connect(timeout=2.0))
+        client = self._make_client()
+        self.assertTrue(client.connect(timeout=self._CONNECT_TIMEOUT))
         try:
             data = {
                 "type": "InitScene",
@@ -571,7 +585,7 @@ class TestGuiIpc(unittest.TestCase):
                 },
             }
             self.assertTrue(client._send_packet(data))
-            resp = client._recv_packet(timeout=30.0)
+            resp = client._recv_packet(timeout=self._RECV_TIMEOUT)
             self.assertIsNotNone(resp)
             self.assertEqual(resp.get("type"), "Ack")
 

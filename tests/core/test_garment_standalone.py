@@ -4,6 +4,7 @@
 型紙はすべて平面パネル: 前後身頃 (衿ぐり・肩傾斜・アームホール整形) と
 袖の前後パネル (天側・地側の縫合で筒化)。立体化は縫合とドレープに任せる。
 """
+import functools
 import os
 import sys
 import unittest
@@ -21,6 +22,12 @@ from taremin_cloth.utils.fixture_io import audit_seams, load_scene_manifest
 
 MANIFEST = os.path.join(project_root, "tests", "fixtures", "garments",
                         "tshirt", "tshirt_scene.json")
+
+
+@functools.lru_cache(maxsize=1)
+def _load_tshirt_manifest():
+    """並列メソッド分割実行に対応するためキャッシュ付きでマニフェストを読み込む"""
+    return load_scene_manifest(MANIFEST)
 
 
 def run_drape(m, steps=150):
@@ -50,13 +57,12 @@ def run_drape(m, steps=150):
 
 
 class TestTShirtOnSiroino(unittest.TestCase):
-    @classmethod
-    def setUpClass(cls):
+    def setUp(self):
         try:
             import taremin_cloth_core  # noqa
         except ImportError:
-            raise unittest.SkipTest("taremin_cloth_core が利用できないためスキップします")
-        cls.m = load_scene_manifest(MANIFEST)
+            self.skipTest("taremin_cloth_core が利用できないためスキップします")
+        self.m = _load_tshirt_manifest()
 
     def test_manifest_resolves(self):
         m = self.m

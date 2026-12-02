@@ -19,7 +19,9 @@ import glob
 import os
 import re
 import sys
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Dict, List, Set, Tuple
 
@@ -58,49 +60,71 @@ class NoRedirectHandler(urllib.request.HTTPRedirectHandler):
 
 def check_external_url(url: str, timeout: float = 10.0) -> Tuple[bool, int, str]:
     """外部リンク (HTTP/HTTPS) の到達可能性を検証する."""
-    headers = {
-        "User-Agent": (
+    host = (urllib.parse.urlparse(url).hostname or "").lower()
+    is_wikimedia = (
+        host in ("wikipedia.org", "wikimedia.org")
+        or host.endswith((".wikipedia.org", ".wikimedia.org"))
+    )
+    user_agent = (
+        "TareminClothLinkChecker/1.0 (https://github.com/Taremin/TareminCloth)"
+        if is_wikimedia
+        else (
             "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
             "AppleWebKit/537.36 (KHTML, like Gecko) "
             "Chrome/120.0.0.0 Safari/537.36"
-        ),
+        )
+    )
+    headers = {
+        "User-Agent": user_agent,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     }
 
-    req = urllib.request.Request(url, headers=headers)
-    try:
-        with urllib.request.urlopen(req, timeout=timeout) as response:
-            status = response.status
-            return (200 <= status < 400, status, "OK")
-    except urllib.error.HTTPError as e:
-        if "doi.org" in url and e.code == 403:
-            opener = urllib.request.build_opener(NoRedirectHandler)
-            try:
-                doi_req = urllib.request.Request(url, headers=headers)
-                with opener.open(doi_req, timeout=timeout) as doi_resp:
-                    return (True, doi_resp.status, "DOI Resolved (302 Found)")
-            except urllib.error.HTTPError as doi_e:
-                if doi_e.code in (301, 302, 303, 307, 308):
-                    return (True, doi_e.code, f"DOI Resolved to {doi_e.headers.get('Location', '')}")
-
-        # 自リポジトリまたは GitHub Releases の場合（プライベートまたは初回リリース前は404が返るため許容）
-        if "github.com" in url:
-            if "taremin" in url.lower() and ("taremincloth" in url.lower() or "taremin_cloth" in url.lower()):
-                return (True, 200, "Own repository link (Private or pending first release)")
-            if url.endswith("/releases") and e.code == 404:
-                repo_base = url[: -len("/releases")]
+    for attempt in range(2):
+        req = urllib.request.Request(url, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as response:
+                status = response.status
+                return (200 <= status < 400, status, "OK")
+        except urllib.error.HTTPError as e:
+            if e.code == 429:
+                if attempt == 0:
+                    retry_raw = e.headers.get("Retry-After", "") if e.headers else ""
+                    try:
+                        delay = min(max(0.5, float(retry_raw)), 3.0)
+                    except (TypeError, ValueError):
+                        delay = 1.5
+                    time.sleep(delay)
+                    continue
+                return (True, 429, "Rate limited by remote host")
+            if "doi.org" in url and e.code == 403:
+                opener = urllib.request.build_opener(NoRedirectHandler)
                 try:
-                    base_req = urllib.request.Request(repo_base, headers=headers)
-                    with urllib.request.urlopen(base_req, timeout=timeout) as base_resp:
-                        if 200 <= base_resp.status < 400:
-                            return (True, 200, "Repository exists (Releases page will be created upon first release)")
-                except Exception:
-                    pass
-        return (False, e.code, str(e.reason))
-    except urllib.error.URLError as e:
-        return (False, 0, str(e.reason))
-    except Exception as e:
-        return (False, 0, str(e))
+                    doi_req = urllib.request.Request(url, headers=headers)
+                    with opener.open(doi_req, timeout=timeout) as doi_resp:
+                        return (True, doi_resp.status, "DOI Resolved (302 Found)")
+                except urllib.error.HTTPError as doi_e:
+                    if doi_e.code in (301, 302, 303, 307, 308):
+                        return (True, doi_e.code, f"DOI Resolved to {doi_e.headers.get('Location', '')}")
+
+            # 自リポジトリまたは GitHub Releases の場合（プライベートまたは初回リリース前は404が返るため許容）
+            if "github.com" in url:
+                if "taremin" in url.lower() and ("taremincloth" in url.lower() or "taremin_cloth" in url.lower()):
+                    return (True, 200, "Own repository link (Private or pending first release)")
+                if url.endswith("/releases") and e.code == 404:
+                    repo_base = url[: -len("/releases")]
+                    try:
+                        base_req = urllib.request.Request(repo_base, headers=headers)
+                        with urllib.request.urlopen(base_req, timeout=timeout) as base_resp:
+                            if 200 <= base_resp.status < 400:
+                                return (True, 200, "Repository exists (Releases page will be created upon first release)")
+                    except Exception:
+                        pass
+            return (False, e.code, str(e.reason))
+        except urllib.error.URLError as e:
+            return (False, 0, str(e.reason))
+        except Exception as e:
+            return (False, 0, str(e))
+    return (False, 0, "Unexpected retry termination")
 
 
 def lint_markdown_content(file_path: str, lines: List[str]) -> Tuple[List[Tuple[int, str]], List[Tuple[int, str]], List[Tuple[int, str]]]:
@@ -472,7 +496,9 @@ def main():
                 checked_external_urls.add(url)
                 success, code, msg = check_external_url(url)
                 if success:
-                    print(f"    [PASS] ({code}) {url}")
+                    tag = "WARN" if code == 429 else "PASS"
+                    detail = f"{code}: {msg}" if code == 429 else str(code)
+                    print(f"    [{tag}] ({detail}) {url}")
                 else:
                     print(f"    [FAIL] ({code}: {msg}) {url}")
                     all_success = False

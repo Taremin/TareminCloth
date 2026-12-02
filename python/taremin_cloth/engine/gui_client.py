@@ -266,9 +266,10 @@ def _json_numpy_default(obj):
 
 
 class ClothGuiClient:
-    def __init__(self, host: str = "127.0.0.1", port: int = 9055):
+    def __init__(self, host: str = "127.0.0.1", port: int = 9055, *, timeout_scale: float = 1.0):
         self.host = host
         self.port = port
+        self._timeout_scale = max(1.0, float(timeout_scale))
         self.sock: Optional[socket.socket] = None
         self._is_connected = False
         self._last_frame_seq = 0
@@ -298,7 +299,7 @@ class ClothGuiClient:
 
         try:
             sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-            sock.settimeout(timeout)
+            sock.settimeout(float(timeout) * self._timeout_scale)
             sock.connect((self.host, self.port))
             sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
             sock.setblocking(False)
@@ -337,7 +338,8 @@ class ClothGuiClient:
             view = memoryview(packet)
             total = len(packet)
             sent = 0
-            deadline = time.perf_counter() + float(timeout)
+            eff_timeout = float(timeout) * self._timeout_scale
+            deadline = time.perf_counter() + eff_timeout
 
             while sent < total:
                 try:
@@ -347,7 +349,7 @@ class ClothGuiClient:
                     sent += n
                 except (BlockingIOError, InterruptedError):
                     if time.perf_counter() > deadline:
-                        logger.error(f"[GuiClient] Send timeout after {timeout}s ({sent}/{total} bytes)")
+                        logger.error(f"[GuiClient] Send timeout after {eff_timeout}s ({sent}/{total} bytes)")
                         self.disconnect()
                         return False
                     time.sleep(0.001)
@@ -508,7 +510,7 @@ class ClothGuiClient:
         if not self._send_packet(data):
             return False
 
-        resp = self._recv_packet(timeout=30.0)
+        resp = self._recv_packet(timeout=30.0 * self._timeout_scale)
         return resp is not None and resp.get("type") == "Ack"
 
     def send_update_colliders(self, scene=None) -> bool:
@@ -709,10 +711,11 @@ class ClothGuiClient:
         if not self._send_packet({"type": "GetLatestCoords"}):
             return None
 
+        eff_timeout = float(timeout) * self._timeout_scale
         start = time.perf_counter()
         resp = None
-        while time.perf_counter() - start < timeout:
-            resp = self._recv_packet(timeout=0.1)
+        while time.perf_counter() - start < eff_timeout:
+            resp = self._recv_packet(timeout=min(0.5, eff_timeout))
             if resp and resp.get("type") == "Coords":
                 break
 
@@ -741,10 +744,11 @@ class ClothGuiClient:
         if not self._send_packet({"type": "GetStatus"}):
             return None
 
+        eff_timeout = float(timeout) * self._timeout_scale
         start = time.perf_counter()
         resp = None
-        while time.perf_counter() - start < timeout:
-            resp = self._recv_packet(timeout=0.1)
+        while time.perf_counter() - start < eff_timeout:
+            resp = self._recv_packet(timeout=min(0.5, eff_timeout))
             if resp and resp.get("type") == "Status":
                 break
 
@@ -758,15 +762,16 @@ class ClothGuiClient:
         self._last_step_ms = data.get("step_time_ms", 0.0)
         return data
 
-    def apply_pose(self) -> Optional[np.ndarray]:
+    def apply_pose(self, *, timeout: float = 5.0) -> Optional[np.ndarray]:
         """確定ポーズの座標を取得する"""
         if not self._send_packet({"type": "ApplyPose"}):
             return None
 
+        eff_timeout = float(timeout) * self._timeout_scale
         start = time.perf_counter()
         resp = None
-        while time.perf_counter() - start < 5.0:
-            resp = self._recv_packet(timeout=0.5)
+        while time.perf_counter() - start < eff_timeout:
+            resp = self._recv_packet(timeout=min(1.0, eff_timeout))
             if resp and resp.get("type") == "AppliedPose":
                 break
 
@@ -787,7 +792,7 @@ class ClothGuiClient:
             packet["data"] = data
         if not self._send_packet(packet):
             return False
-        resp = self._recv_packet(timeout=timeout)
+        resp = self._recv_packet(timeout=float(timeout) * self._timeout_scale)
         return resp is not None and resp.get("type") == "Ack"
 
     def play(self) -> bool:

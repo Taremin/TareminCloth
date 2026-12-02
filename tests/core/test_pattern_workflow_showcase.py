@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+# parallel: gpu
 """スタンドアロン向けパターンエディタ衣服制作ワークフロー＆出力アセットのスモークテスト."""
 
 from __future__ import annotations
@@ -11,6 +12,8 @@ import tempfile
 import unittest
 
 from PIL import Image
+
+from tests import is_software_gpu
 
 _REPO_ROOT = Path(__file__).resolve().parents[2]
 _PYTHON_DIR = _REPO_ROOT / "python"
@@ -113,6 +116,8 @@ class TestPatternWorkflowShowcase(unittest.TestCase):
                 )
 
     def test_pants_waist_elastic_band_workflow(self) -> None:
+        if is_software_gpu():
+            self.skipTest("高密度60F本生産シミュレーションは物理GPU必須のためソフトウェアGPUではスキップ")
         bones = get_siroino_bones()
         _, _, collider_tris = load_siroino_collider()
         with tempfile.TemporaryDirectory() as tmp:
@@ -151,6 +156,8 @@ class TestPatternWorkflowShowcase(unittest.TestCase):
             self.assertGreaterEqual(res.summary["quad_remesh_static"]["quad_ratio"], 0.95)
 
     def test_tshirt_bone_wrap_sleeve_closure(self) -> None:
+        if is_software_gpu():
+            self.skipTest("高密度42F本生産シミュレーションは物理GPU必須のためソフトウェアGPUではスキップ")
         bones = get_siroino_bones()
         _, _, collider_tris = load_siroino_collider()
         with tempfile.TemporaryDirectory() as tmp:

@@ -1,3 +1,4 @@
+# parallel: gpu
 """Phase 4.1 未カバー領域（SmoothTool / GUI Preview / log_tools 5コマンド）のテスト"""
 
 import argparse

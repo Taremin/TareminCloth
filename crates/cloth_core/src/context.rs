@@ -18,6 +18,8 @@ static DEVICE_EPOCH: AtomicU64 = AtomicU64::new(0);
 pub enum GpuContextError {
     #[error("適合するGPUアダプタが見つかりませんでした")]
     AdapterNotFound,
+    #[error("TAREMIN_CLOTH_FORBID_GPU により GPU 初期化が禁止されています (CPU専用レーンからの誤呼び出し)")]
+    GpuForbidden,
     #[error("GPUデバイスの要求に失敗しました: {0}")]
     DeviceRequestFailed(#[from] wgpu::RequestDeviceError),
 }
@@ -80,6 +82,38 @@ fn format_device_type(d: wgpu::DeviceType) -> String {
     }
 }
 
+fn parse_env_flag(raw: Option<&str>) -> bool {
+    matches!(
+        raw.map(|s| s.trim().to_ascii_lowercase()).as_deref(),
+        Some("1" | "true" | "yes" | "on")
+    )
+}
+
+fn env_flag(name: &str) -> bool {
+    parse_env_flag(std::env::var(name).ok().as_deref())
+}
+
+fn resolve_effective_backend_from(backend_str: Option<&str>, env_val: Option<&str>) -> Option<String> {
+    if let Some(b) = backend_str {
+        let trimmed = b.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(e) = env_val {
+        let trimmed = e.trim();
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+fn resolve_effective_backend(backend_str: Option<&str>) -> Option<String> {
+    let env_val = std::env::var("TAREMIN_CLOTH_BACKEND").ok();
+    resolve_effective_backend_from(backend_str, env_val.as_deref())
+}
+
 fn parse_backends(backend_str: Option<&str>) -> wgpu::Backends {
     match backend_str.map(|s| s.to_lowercase()).as_deref() {
         Some("dx12") => wgpu::Backends::DX12,
@@ -140,7 +174,8 @@ impl GpuContext {
 
     /// 利用可能なGPUデバイスの一覧を取得する（指定バックエンド対応デバイスのみを走査）
     pub fn enumerate_available_devices(backend_str: Option<&str>) -> Vec<GpuDeviceInfo> {
-        let backends = parse_backends(backend_str);
+        let eff_backend = resolve_effective_backend(backend_str);
+        let backends = parse_backends(eff_backend.as_deref());
 
         let instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
@@ -179,6 +214,27 @@ impl GpuContext {
         backend_str: Option<&str>,
         device_index: Option<usize>,
     ) -> Result<Self, GpuContextError> {
+        let forbid_gpu = env_flag("TAREMIN_CLOTH_FORBID_GPU");
+        let force_software = env_flag("TAREMIN_CLOTH_FORCE_SOFTWARE_GPU");
+        let eff_backend = resolve_effective_backend(backend_str);
+        Self::create_device_with_options_async(
+            eff_backend.as_deref(),
+            device_index,
+            forbid_gpu,
+            force_software,
+        )
+        .await
+    }
+
+    async fn create_device_with_options_async(
+        backend_str: Option<&str>,
+        device_index: Option<usize>,
+        forbid_gpu: bool,
+        force_software: bool,
+    ) -> Result<Self, GpuContextError> {
+        if forbid_gpu {
+            return Err(GpuContextError::GpuForbidden);
+        }
         let backends = parse_backends(backend_str);
         let mut instance = wgpu::Instance::new(&wgpu::InstanceDescriptor {
             backends,
@@ -192,26 +248,37 @@ impl GpuContext {
                 .nth(idx)
                 .ok_or(GpuContextError::AdapterNotFound)?
         } else {
-            // 1. 指定バックエンドで高パフォーマンスアダプタを検索
-            let adapter_opt = instance
-                .request_adapter(&wgpu::RequestAdapterOptions {
-                    power_preference: wgpu::PowerPreference::HighPerformance,
-                    compatible_surface: None,
-                    force_fallback_adapter: false,
-                })
-                .await;
+            let adapter_opt = if force_software {
+                // ソフトウェアアダプタ (Lavapipe, WARP 等) を強制要求
+                instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::LowPower,
+                        compatible_surface: None,
+                        force_fallback_adapter: true,
+                    })
+                    .await
+            } else {
+                // 1. 指定バックエンドで高パフォーマンスアダプタを検索
+                let hw_opt = instance
+                    .request_adapter(&wgpu::RequestAdapterOptions {
+                        power_preference: wgpu::PowerPreference::HighPerformance,
+                        compatible_surface: None,
+                        force_fallback_adapter: false,
+                    })
+                    .await;
 
-            let adapter_opt = match adapter_opt {
-                Some(a) => Some(a),
-                None => {
-                    // 2. ソフトウェアアダプタ (Lavapipe, WARP 等) へのフォールバック
-                    instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::LowPower,
-                            compatible_surface: None,
-                            force_fallback_adapter: true,
-                        })
-                        .await
+                match hw_opt {
+                    Some(a) => Some(a),
+                    None => {
+                        // 2. ソフトウェアアダプタ (Lavapipe, WARP 等) へのフォールバック
+                        instance
+                            .request_adapter(&wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::LowPower,
+                                compatible_surface: None,
+                                force_fallback_adapter: true,
+                            })
+                            .await
+                    }
                 }
             };
 
@@ -223,24 +290,35 @@ impl GpuContext {
                         backends: wgpu::Backends::PRIMARY,
                         ..Default::default()
                     });
-                    let fallback_adapter = fallback_instance
-                        .request_adapter(&wgpu::RequestAdapterOptions {
-                            power_preference: wgpu::PowerPreference::HighPerformance,
-                            compatible_surface: None,
-                            force_fallback_adapter: false,
-                        })
-                        .await;
-                    let selected = match fallback_adapter {
-                        Some(a) => a,
-                        None => {
-                            fallback_instance
-                                .request_adapter(&wgpu::RequestAdapterOptions {
-                                    power_preference: wgpu::PowerPreference::LowPower,
-                                    compatible_surface: None,
-                                    force_fallback_adapter: true,
-                                })
-                                .await
-                                .ok_or(GpuContextError::AdapterNotFound)?
+                    let selected = if force_software {
+                        fallback_instance
+                            .request_adapter(&wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::LowPower,
+                                compatible_surface: None,
+                                force_fallback_adapter: true,
+                            })
+                            .await
+                            .ok_or(GpuContextError::AdapterNotFound)?
+                    } else {
+                        let fallback_adapter = fallback_instance
+                            .request_adapter(&wgpu::RequestAdapterOptions {
+                                power_preference: wgpu::PowerPreference::HighPerformance,
+                                compatible_surface: None,
+                                force_fallback_adapter: false,
+                            })
+                            .await;
+                        match fallback_adapter {
+                            Some(a) => a,
+                            None => {
+                                fallback_instance
+                                    .request_adapter(&wgpu::RequestAdapterOptions {
+                                        power_preference: wgpu::PowerPreference::LowPower,
+                                        compatible_surface: None,
+                                        force_fallback_adapter: true,
+                                    })
+                                    .await
+                                    .ok_or(GpuContextError::AdapterNotFound)?
+                            }
                         }
                     };
                     // フォールバック生成に使った Instance を保持する（ドロップによるハンドル無効化防止）
@@ -512,5 +590,45 @@ mod tests {
         let recovered = GpuContext::get_or_init().expect("Device Lost 後の自動再初期化に成功すべき");
         assert!(!recovered.is_device_lost());
         assert!(recovered.epoch > old_epoch, "再初期化後は DEVICE_EPOCH が更新されるべき");
+    }
+
+    #[test]
+    fn test_forbid_gpu_env_blocks_device_creation() {
+        // 同一プロセス内の他テストを汚染しないよう、フラグ論理を直接検証する
+        assert!(parse_env_flag(Some("1")));
+        assert!(parse_env_flag(Some(" TRUE ")));
+        assert!(parse_env_flag(Some("yes")));
+        assert!(!parse_env_flag(Some("0")));
+        assert!(!parse_env_flag(None));
+
+        let res = pollster::block_on(GpuContext::create_device_with_options_async(
+            None,
+            None,
+            true,
+            false,
+        ));
+        assert!(
+            matches!(res, Err(GpuContextError::GpuForbidden)),
+            "forbid_gpu=true のとき GpuForbidden が返るべき: {:?}",
+            res.err()
+        );
+    }
+
+    #[test]
+    fn test_resolve_effective_backend_env() {
+        assert_eq!(
+            resolve_effective_backend_from(None, Some("vulkan")).as_deref(),
+            Some("vulkan")
+        );
+        assert_eq!(
+            resolve_effective_backend_from(Some("dx12"), Some("vulkan")).as_deref(),
+            Some("dx12")
+        );
+        assert_eq!(
+            resolve_effective_backend_from(Some("  "), Some(" vulkan ")).as_deref(),
+            Some("vulkan")
+        );
+        assert_eq!(resolve_effective_backend_from(None, Some("   ")), None);
+        assert_eq!(resolve_effective_backend_from(None, None), None);
     }
 }

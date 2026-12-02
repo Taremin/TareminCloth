@@ -24,6 +24,10 @@
 > **「Blenderシミュレーション検証時は `sim.step()` を直接呼ばず、共通関数 `step_cloth_scene` を使用する」**
 > - `sim.step()` のみを単独で呼ぶと、UI実行時に毎フレーム実行されるパラメータ同期（`sync_cloth_parameters`）やコライダー同期（`sync_colliders`）がバイパスされ、アドオンUI実行時の挙動（パラメータ再設定の副作用など）を検知できません。
 > - テストや再現スクリプトを作成する際は、必ず `from taremin_cloth import step_cloth_scene` を呼び出し、本番と完全に同一のライフサイクルで検証してください。
+>
+> **「push前・コミット最終検証では必ず `python run_tests.py --pre-push` を実行する」**
+> - `python run_tests.py --ci` のみでは GPU レーン分離・バイナリ鮮度・クロスバックエンド差分（DX12 / Vulkan）・各種静的監査が検証されません。
+> - リモートへ push する前、およびコミット完了前の最終ゲートとして、必ず `python run_tests.py --pre-push`（Rust 側を変更した場合は `--pre-push --build`）を実行し、Rust（DX12 / Vulkan）・Python スタンドアロン（`software-gpu-lane` + `TAREMIN_CLOTH_FORBID_GPU=1`）・全静的監査の通過を確認してください。
 
 ---
 
@@ -39,7 +43,11 @@ Copy-Item "target/release/taremin_cloth_core.dll" "taremin_cloth_core.pyd" -Forc
 Copy-Item "target/release/taremin_cloth_core.dll" "python/taremin_cloth/taremin_cloth_core.pyd" -Force
 
 # 3. Python側の主要単体・統合テストの実行（並列・高速スタンドアロン・Blender不要）
-# 【推奨】GitHub Actions CIと同一の最小隔離環境（.venv_ci）で自動並列実行（既定ワーカー数は CPU コア数の半分・最大 4）
+# 【push前推奨】Rust(DX12/Vulkan)・Python(GPUレーン分離+CPUレーンGPU禁止)・全静的監査を一括再現
+python run_tests.py --pre-push
+# ソース変更後の自動ビルド付きで実行する場合
+python run_tests.py --pre-push --build
+# 【軽量】GitHub Actions CIと同一の最小隔離環境（.venv_ci）でPythonスタンドアロンテストのみ実行（既定ワーカー数は CPU コア数の半分・最大 4）
 python run_tests.py --ci
 # ワーカー数や実行粒度を指定して実行（--workers 1 / -j 1 で順次実行にフォールバック）
 python run_tests.py --ci -j 4
@@ -61,6 +69,14 @@ python tools/audit_function_args.py --check
 
 # リプレイ網羅性静的監査（PyO3ミューテータ・dispatch録画ガード・Python engine AST呼び出しの漏れ検知・Blender不要）
 python tools/audit_replay_coverage.py --check
+
+# テストレーンGPU分類漏れ監査（CPUレーンにGPU実行テストが混入していないか検査・Blender不要）
+python tools/audit_test_lanes.py --check
+
+# GPU バックエンド/制御用環境変数（CI再現・クロスバックエンド確認用）
+#   TAREMIN_CLOTH_BACKEND=vulkan|dx12          : 既定GPUバックエンドの上書き
+#   TAREMIN_CLOTH_FORCE_SOFTWARE_GPU=1         : WARP / Lavapipe 等のソフトウェアGPUを強制選択
+#   TAREMIN_CLOTH_FORBID_GPU=1                 : GPU初期化を禁止（CPU専用レーン誤呼出の検知用）
 
 # または現在の環境上で直接実行
 python -m unittest tests/core/test_mesh_analysis.py
@@ -159,6 +175,7 @@ sim.save_profile_trace("scratch/trace.json")  # chrome://tracing で開ける
 | `audit_i18n` | UI/プロパティの description・name・選択肢の未翻訳およびデッドキーをAST解析で完全監査 | `python tools/audit_i18n.py`<br>`python tools/audit_i18n.py --check` |
 | `audit_args` | 関数の引数順序ミス防止・ブールトラップ・キーワード専用引数規約をAST解析で監査 | `python tools/audit_function_args.py`<br>`python tools/audit_function_args.py --check` |
 | `audit_replay` | PyO3ミューテータ・`dispatch.rs`・Python側呼び出しの記録抜けを静的AST監査 | `python tools/audit_replay_coverage.py --check` |
+| `audit_test_lanes` | `parallel_unittest` の CPU レーンに GPU 実行テストが誤分類されていないかAST監査 | `python tools/audit_test_lanes.py --check` |
 
 > [!TIP]
 > **スパース記録 (2階層ロギング)**: `sim.set_debug_recording_options(full_stride=5, ring_size=3, lookahead=2, enable_triggers=True)` で間引きフル保存+トリガー時文脈復元。スタブ区間は `checkpoint`（座標・状態スナップショット）を省略し `commands` と `stats` のみを記録する (`inspect` はstats表示、`render/check/export-obj` は近傍フルを案内、`replay_range/replay_until/slice_debug_log` は `Header.initial_checkpoint` または最寄りのフル `SimCheckpoint` からコマンド列を逐次再生して入力連続性を保つ)。デバッグログは v4 Command Log × Checkpoint 形式（`version: 4` の `Header` + `Asset` + `Frame`）で保存される。
@@ -296,7 +313,7 @@ Python側で定義する関数における引数の順序ミスやブールト�
 3. **Blender API規約メソッドの例外**:
    - `execute(self, context)` や `modal`、プロパティ更新コールバックなどのBlender側から位置引数で呼び出される関数はキーワード専用化の対象外です。
 4. **監査ツールによる検証**:
-   - コミット前に `python tools/audit_function_args.py` で引数設計規約に違反していないかを検証してください。
+   - コミット前に `python tools/audit_function_args.py` で引数設計規約に違反していないかを検証してください（`python run_tests.py --pre-push` でも全静的監査を一括検証できます）。
 
 ---
 

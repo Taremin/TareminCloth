@@ -93,7 +93,7 @@ pub struct GpuClothSimulator {
     pub(crate) staging_buffers: [wgpu::Buffer; 2],
     pub(crate) staging_idx: usize,
     pub(crate) async_pending: bool,
-    pub(crate) async_receiver: Option<futures_intrusive::channel::shared::OneshotReceiver<Result<(), wgpu::BufferAsyncError>>>,
+    pub(crate) async_receiver: Option<std::sync::Arc<std::sync::atomic::AtomicU8>>,
 
     // チューニングオプション
     pub workgroup_size: u32,
@@ -2163,6 +2163,9 @@ impl GpuClothSimulator {
     /// BONE_SDFテクスチャ内容を密パックバイト列 (Rg16Float, 4B/voxel) で読戻す。
     /// デバッグ記録専用のブロッキング読戻し。異常時は None。
     pub fn read_bone_sdf_texture(&self) -> Option<Vec<u8>> {
+        if self.context.is_device_lost() {
+            return None;
+        }
         let (w, h, d) = self.bone_sdf_dims()?;
         let bytes_per_pixel = 4u64;
         let unpadded = (w as u64) * bytes_per_pixel;
@@ -2206,17 +2209,8 @@ impl GpuClothSimulator {
         self.context.queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..total);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |v| {
-            let _ = sender.send(v);
-        });
-        self.context.device.poll(wgpu::Maintain::Wait);
-        match pollster::block_on(receiver.receive()) {
-            Some(Ok(())) => {}
-            other => {
-                eprintln!("[TareminCloth] ボーンSDFリードバックに失敗しました: {:?}", other);
-                return None;
-            }
+        if !self.map_and_wait(slice, "ボーンSDFリードバック") {
+            return None;
         }
 
         let data = slice.get_mapped_range();
@@ -2791,7 +2785,7 @@ impl GpuClothSimulator {
 
     /// 動的ボーンSDF復元時用: 現在のボーン姿勢で全ボーンSDFを即時・同期再ベイクする
     pub(crate) fn force_rebake_dynamic_bone_sdf_all(&mut self) {
-        if self.dynamic_sdf_setup.is_none() || self.bone_transforms.is_empty() {
+        if self.dynamic_sdf_setup.is_none() || self.bone_transforms.is_empty() || self.context.is_device_lost() {
             return;
         }
         let saved_enabled = self.enable_dynamic_bone_sdf;
@@ -3864,7 +3858,9 @@ impl Drop for GpuClothSimulator {
     fn drop(&mut self) {
         // GPUキューの未完了コマンド（特にWARP/ソフトウェアアダプタ環境下での非同期実行）
         // を待機し、バッファ破棄時のuse-after-freeアクセス違反（SIGSEGV）を防止する
-        self.context.device.poll(wgpu::Maintain::Wait);
+        if !self.context.is_device_lost() {
+            self.context.device.poll(wgpu::Maintain::Wait);
+        }
     }
 }
 

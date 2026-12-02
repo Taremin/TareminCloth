@@ -538,6 +538,201 @@ class TestParallelUnittestExecution(unittest.TestCase):
             self.assertNotEqual(records["gpu_lost"], records["gpu_ok"])
             self.assertNotEqual(records["gpu_1"], records["cpu"])
 
+    def test_gui_ipc_and_pattern_workflow_showcase_classified_as_gpu(self):
+        """GUI IPC および衣服ワークフローテストが GPU レーンに分類されること"""
+        for fname in ("test_gui_ipc.py", "test_pattern_workflow_showcase.py"):
+            units = discover_test_units(REPO_ROOT, pattern=fname, scope="standalone")
+            self.assertTrue(len(units) >= 1, f"{fname} のユニットが見つかりません")
+            self.assertTrue(
+                all(u.uses_gpu for u in units),
+                f"{fname} が GPU レーンに分類されていません",
+            )
+
+    def test_parallel_gpu_directive_and_cpu_worker_forbid_gpu_env(self):
+        """# parallel: gpu 認識と software-gpu-lane での CPU レーン GPU 禁止環境変数注入を検証"""
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            pkg_dir = tmp_path / "env_lane_tests"
+            pkg_dir.mkdir()
+            (pkg_dir / "__init__.py").write_text("", encoding="utf-8")
+            env_log = tmp_path / "envs.log"
+            cpu_done_flag = tmp_path / "cpu_done.flag"
+
+            # 識別子を含まないが `# parallel: gpu` ディレクティブで GPU レーンに割り当てるテスト
+            # CPUワーカー(w2)がCPUテストを確実に処理するよう、cpu_done.flag 作成まで待機する
+            (pkg_dir / "test_directive_gpu.py").write_text(
+                (
+                    "# parallel: gpu\n"
+                    "import os, time, unittest\n"
+                    "from pathlib import Path\n"
+                    f"LOG_PATH = {str(env_log)!r}\n"
+                    f"FLAG_PATH = Path({str(cpu_done_flag)!r})\n"
+                    "class TestDirectiveGpu(unittest.TestCase):\n"
+                    "    def test_gpu_env(self):\n"
+                    "        deadline = time.monotonic() + 10.0\n"
+                    "        while not FLAG_PATH.exists() and time.monotonic() < deadline:\n"
+                    "            time.sleep(0.02)\n"
+                    "        val = os.environ.get('TAREMIN_CLOTH_FORBID_GPU', '')\n"
+                    "        with open(LOG_PATH, 'a', encoding='utf-8') as f:\n"
+                    "            f.write(f'gpu={val}\\n')\n"
+                    "        self.assertEqual(val, '')\n"
+                ),
+                encoding="utf-8",
+            )
+            (pkg_dir / "test_plain_cpu.py").write_text(
+                (
+                    "import os, unittest\n"
+                    "from pathlib import Path\n"
+                    f"LOG_PATH = {str(env_log)!r}\n"
+                    f"FLAG_PATH = Path({str(cpu_done_flag)!r})\n"
+                    "class TestPlainCpu(unittest.TestCase):\n"
+                    "    def test_cpu_env(self):\n"
+                    "        val = os.environ.get('TAREMIN_CLOTH_FORBID_GPU', '')\n"
+                    "        with open(LOG_PATH, 'a', encoding='utf-8') as f:\n"
+                    "            f.write(f'cpu={val}\\n')\n"
+                    "        FLAG_PATH.write_text('done', encoding='utf-8')\n"
+                    "        self.assertEqual(val, '1')\n"
+                ),
+                encoding="utf-8",
+            )
+
+            units = discover_test_units(tmp_path, test_roots=[pkg_dir], scope="all")
+            by_name = {u.file_path.name: u for u in units}
+            self.assertTrue(by_name["test_directive_gpu.py"].uses_gpu)
+            self.assertFalse(by_name["test_plain_cpu.py"].uses_gpu)
+
+            rc = run_parallel_python_tests(
+                tmp_path,
+                test_roots=[pkg_dir],
+                workers=2,
+                granularity="method",
+                scope="all",
+                verbosity=0,
+                serialize_gpu=True,
+            )
+            self.assertEqual(rc, 0)
+            lines = env_log.read_text(encoding="utf-8").splitlines()
+            self.assertIn("gpu=", lines)
+            self.assertIn("cpu=1", lines)
+
+    def test_audit_test_lanes_detects_indirect_and_cyclic_gpu_leaks(self):
+        """audit_test_lanes が 2 ホップ先サブモジュール経由や循環インポート下の GPU 漏れを検出し、純 CPU は通過させること"""
+        from tools.audit_test_lanes import audit_test_lanes
+
+        with tempfile.TemporaryDirectory() as tmp_dir:
+            tmp_path = Path(tmp_dir)
+            pkg = tmp_path / "sample_pkg"
+            sub = pkg / "submod"
+            tests_dir = tmp_path / "sample_tests"
+            pkg.mkdir()
+            sub.mkdir()
+            tests_dir.mkdir()
+            (pkg / "__init__.py").write_text("", encoding="utf-8")
+            (sub / "__init__.py").write_text("", encoding="utf-8")
+            (tests_dir / "__init__.py").write_text("", encoding="utf-8")
+
+            # 1. 2ホップ先サブモジュール属性 (sample_pkg.submod.gpu_entry) 経由の漏れ
+            (sub / "gpu_entry.py").write_text(
+                (
+                    "from taremin_cloth_core import ClothSimulator\n"
+                    "def run_gpu():\n"
+                    "    return ClothSimulator\n"
+                ),
+                encoding="utf-8",
+            )
+            (pkg / "helper.py").write_text(
+                (
+                    "from sample_pkg import submod\n"
+                    "from sample_pkg.submod import gpu_entry\n"
+                    "def indirect_call():\n"
+                    "    return gpu_entry.run_gpu()\n"
+                    "def cpu_only():\n"
+                    "    return 42\n"
+                ),
+                encoding="utf-8",
+            )
+
+            # 2. 循環参照 mod_a.p <-> mod_b.b (p が b の後に q(GPU) を呼ぶケース)
+            #    p から辿ると b は cycle で一旦 None になるがキャッシュされず、
+            #    後続の test_cycle_b (b のみ呼出) でも偽陰性にならないこと
+            (pkg / "mod_a.py").write_text(
+                (
+                    "from taremin_cloth_core import ClothSimulator\n"
+                    "def q_gpu():\n"
+                    "    return ClothSimulator\n"
+                    "def p():\n"
+                    "    from sample_pkg.mod_b import b\n"
+                    "    b()\n"
+                    "    return q_gpu()\n"
+                ),
+                encoding="utf-8",
+            )
+            (pkg / "mod_b.py").write_text(
+                (
+                    "def b():\n"
+                    "    from sample_pkg.mod_a import p\n"
+                    "    return p()\n"
+                ),
+                encoding="utf-8",
+            )
+
+            # テスト A: 2ホップ漏れ（未分類）
+            (tests_dir / "test_two_hop_leak.py").write_text(
+                (
+                    "import unittest\n"
+                    "from sample_pkg.helper import indirect_call\n"
+                    "class TestTwoHop(unittest.TestCase):\n"
+                    "    def test_x(self):\n"
+                    "        indirect_call()\n"
+                ),
+                encoding="utf-8",
+            )
+            # テスト B1: p() から入る循環参照
+            (tests_dir / "test_cycle_a_leak.py").write_text(
+                (
+                    "import unittest\n"
+                    "from sample_pkg.mod_a import p\n"
+                    "class TestCycleA(unittest.TestCase):\n"
+                    "    def test_a(self):\n"
+                    "        p()\n"
+                ),
+                encoding="utf-8",
+            )
+            # テスト B2: b() から入る循環参照（キャッシュ汚染の検証）
+            (tests_dir / "test_cycle_b_leak.py").write_text(
+                (
+                    "import unittest\n"
+                    "from sample_pkg.mod_b import b\n"
+                    "class TestCycleB(unittest.TestCase):\n"
+                    "    def test_b(self):\n"
+                    "        b()\n"
+                ),
+                encoding="utf-8",
+            )
+            # テスト C: 純 CPU テスト
+            (tests_dir / "test_pure_cpu.py").write_text(
+                (
+                    "import unittest\n"
+                    "from sample_pkg.helper import cpu_only\n"
+                    "class TestCpu(unittest.TestCase):\n"
+                    "    def test_z(self):\n"
+                    "        self.assertEqual(cpu_only(), 42)\n"
+                ),
+                encoding="utf-8",
+            )
+
+            report = audit_test_lanes(repo_root=tmp_path, test_roots=[tests_dir], scope="all")
+            self.assertEqual(report["status"], "FAIL")
+            violated_files = {v["file"] for v in report["violations"]}
+            self.assertEqual(
+                violated_files,
+                {
+                    "sample_tests/test_two_hop_leak.py",
+                    "sample_tests/test_cycle_a_leak.py",
+                    "sample_tests/test_cycle_b_leak.py",
+                },
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

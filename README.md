@@ -431,9 +431,14 @@ python run_tests.py --ci -t tests/physics/test_demo_scenes.py
 
 ## 🧪 テストの実行
 
-プロジェクト内のテストハーネスを使用して、CI 相当のスタンドアロン環境（`--ci`）や Blender ヘッドレス環境での並列テストを実行できます。
+プロジェクト内のテストハーネスを使用して、CI 相当のスタンドアロン環境（`--ci`）、push 前の CI 一括再現（`--pre-push`）、および Blender ヘッドレス環境での並列テストを実行できます。
 
 ```powershell
+# push 前の CI 一括再現（バイナリ鮮度・Rust DX12/Vulkan・Python GPU レーン分離検証・全静的監査）
+python run_tests.py --pre-push
+# Rust ソース変更後の自動ビルド付きで実行する場合
+python run_tests.py --pre-push --build
+
 # Blender 実環境が必要なテストを並列実行（既定ワーカー数 2）
 python run_tests.py
 

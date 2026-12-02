@@ -278,6 +278,7 @@ class TestPhase1ColliderRegressions(unittest.TestCase):
         scene_empty = SimpleNamespace(name="Scene", frame_current=2, objects=[])
 
         with patch("taremin_cloth.engine.collider.get_or_bake_bone_sdf_for_object", return_value=fake_bake) as mock_bake, \
+             patch("taremin_cloth.engine.collider.get_or_bake_mesh_sdf_for_object", return_value=None), \
              patch("taremin_cloth.engine.collider.get_collider_eval_mesh", return_value=(object(), None, [])), \
              patch("taremin_cloth.engine.collider._extract_mesh_collider_triangles", return_value=(joint_tris, joint_attrs, [])), \
              patch.object(collider.bpy.data, "objects", {"ArmA": arm_a, "ArmB": arm_b, "BodyA": body_a, "BodyB": body_b}):
@@ -514,7 +515,8 @@ class TestPhase1RunnerCurveBake(unittest.TestCase):
             "baked_count": 1,
         }
 
-        with patch.object(runner, "step_cloth_object", return_value=(fake_sim, flat_sim_coords)), \
+        with patch.object(runner, "get_or_create_simulator", return_value=(fake_sim, flat_sim_coords)), \
+             patch.object(runner, "step_cloth_object", return_value=(fake_sim, flat_sim_coords)), \
              patch.object(runner.bpy.data, "objects", {"HoodieCloth": cloth_obj, "DrawstringCurve": curve_obj}):
             runner.bake_step_frame(bake_ctx, 2)
 

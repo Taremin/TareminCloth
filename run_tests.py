@@ -20,7 +20,7 @@ from tools.blender_manager import (
     get_cache_dir,
     get_latest_lts_version,
 )
-from tools.ci_runner import run_ci_tests, clean_ci_venv
+from tools.ci_runner import run_ci_tests, run_pre_push_ci, clean_ci_venv
 
 
 
@@ -46,6 +46,16 @@ def main():
         "--ci",
         action="store_true",
         help="GitHub Actions CI と同一の最小クリーン環境（.venv_ci）でスタンドアロンテストを実行します（Blender不要）。",
+    )
+    parser.add_argument(
+        "--pre-push",
+        action="store_true",
+        help="push 前に Rust(DX12/Vulkan)・Python(GPUレーン分離/FORBID_GPU)・全CI静的監査を一括検証します。",
+    )
+    parser.add_argument(
+        "--build",
+        action="store_true",
+        help="--pre-push 時にビルド済みバイナリが古い場合は自動で cargo build --release を実行します。",
     )
     parser.add_argument(
         "--workers",
@@ -93,6 +103,15 @@ def main():
             return 0
         clean_cached_blender(args.clean)
         return 0
+
+    # Pre-Push CI 一括再現モード実行
+    if args.pre_push:
+        return run_pre_push_ci(
+            repo_root=Path(__file__).parent,
+            build=args.build,
+            workers=args.workers,
+            granularity=args.granularity,
+        )
 
     # CI再現モード実行
     if args.ci:

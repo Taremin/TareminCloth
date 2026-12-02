@@ -74,12 +74,14 @@ jobs:
         run: |
           python -m tools.parallel_unittest --standalone
 
-      - name: Check Protocol, i18n & Function Args Integrity
+      - name: Check Protocol, i18n, Function Args, Replay & Test Lanes Integrity
         shell: bash
         run: |
           python tools/audit_protocol.py --check
           python tools/audit_i18n.py --check
           python tools/audit_function_args.py --check
+          python tools/audit_replay_coverage.py --check
+          python tools/audit_test_lanes.py --check
 
       - name: Check Documentation Integrity (Links, Mermaid, KaTeX)
         shell: bash

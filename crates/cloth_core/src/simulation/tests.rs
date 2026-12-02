@@ -2639,6 +2639,7 @@ mod tests {
         );
 
         // 3. 曲げ振動の Rayleigh 曲げ減衰 (90度L字ヒンジでの一次開閉振動; 平坦位置では距離曲げ勾配が二次微小となるため)
+        // inv_mass=50.0 (m=0.02kg相当) により Frame 60〜90 でも無減衰基準の振動が十分に残る物理条件で比較する
         let run_bend_osc = |bending_damp: f32| -> f32 {
             let positions = [
                 [0.0, 0.0, 0.0],
@@ -2649,7 +2650,7 @@ mod tests {
             let edges = [[0, 1], [0, 2], [1, 2], [0, 3], [1, 3]];
             let faces = [[0, 1, 2], [1, 0, 3]];
             let mesh = ClothMesh::from_raw(
-                &positions, &edges, Some(&faces), Some(&[0.0, 0.0, 0.0, 500.0]),
+                &positions, &edges, Some(&faces), Some(&[0.0, 0.0, 0.0, 50.0]),
                 None, None, None,
                 0, 0.005, 5000.0, 5000.0, 500.0, 150.0, 1.0,
                 None, None,
@@ -2681,7 +2682,12 @@ mod tests {
         };
 
         let bend_undamped = run_bend_osc(0.0);
-        let bend_damped = run_bend_osc(15.0);
+        let bend_damped = run_bend_osc(120.0);
+        assert!(
+            bend_undamped > 0.5,
+            "無減衰基準の曲げ振動が十分に残っていない (数値減衰で丸めノイズ床に到達): undamped={}",
+            bend_undamped
+        );
         assert!(
             bend_damped < bend_undamped * 0.5,
             "曲げRayleigh減衰が効いていない: damped={}, undamped={}",

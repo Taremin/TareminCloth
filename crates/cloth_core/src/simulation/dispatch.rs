@@ -1,8 +1,81 @@
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU8, Ordering};
+use std::time::{Duration, Instant};
+
 use crate::mesh::{GpuCollider, GpuPinConstraint, GpuVertex, SelfCollisionParams, SimParams};
 use super::types::CollisionParams;
 use super::GpuClothSimulator;
 
+fn resolve_readback_timeout() -> Duration {
+    if let Ok(raw) = std::env::var("TAREMIN_CLOTH_READBACK_TIMEOUT_SEC") {
+        if let Ok(sec) = raw.trim().parse::<f64>() {
+            if sec.is_finite() && sec > 0.0 {
+                return Duration::from_secs_f64(sec.max(1.0));
+            }
+        }
+    }
+    Duration::from_secs(60)
+}
+
 impl GpuClothSimulator {
+    /// Device Lost やタイムアウトによるハングを防ぎつつ、map_async の完了を待機する
+    pub(crate) fn wait_for_map_status(&self, status: &AtomicU8, label: &str) -> bool {
+        let timeout = resolve_readback_timeout();
+        let start = Instant::now();
+        let mut iter = 0u32;
+        loop {
+            match status.load(Ordering::Acquire) {
+                1 => return true,
+                2 => {
+                    eprintln!("[TareminCloth] {} に失敗しました (map_async error)", label);
+                    return false;
+                }
+                _ => {}
+            }
+            if self.context.is_device_lost() {
+                eprintln!("[TareminCloth] {} を中断しました (GPU Device Lost)", label);
+                return false;
+            }
+            if start.elapsed() >= timeout {
+                eprintln!(
+                    "[TareminCloth] {} がタイムアウトしたため中断します ({:.1}s)",
+                    label,
+                    timeout.as_secs_f64()
+                );
+                self.context.mark_device_lost();
+                return false;
+            }
+            self.context.device.poll(wgpu::Maintain::Poll);
+            match status.load(Ordering::Acquire) {
+                1 => return true,
+                2 => {
+                    eprintln!("[TareminCloth] {} に失敗しました (map_async error)", label);
+                    return false;
+                }
+                _ => {}
+            }
+            iter = iter.saturating_add(1);
+            if iter > 8 {
+                std::thread::sleep(Duration::from_micros(200));
+            } else {
+                std::thread::yield_now();
+            }
+        }
+    }
+
+    /// ステージングバッファのスライスをマップし、Device Lost 安全ガード付きで待機する
+    pub(crate) fn map_and_wait(&self, slice: wgpu::BufferSlice<'_>, label: &str) -> bool {
+        if self.context.is_device_lost() {
+            return false;
+        }
+        let status = Arc::new(AtomicU8::new(0));
+        let status_cb = Arc::clone(&status);
+        slice.map_async(wgpu::MapMode::Read, move |v| {
+            let code = if v.is_ok() { 1 } else { 2 };
+            status_cb.store(code, Ordering::Release);
+        });
+        self.wait_for_map_status(&status, label)
+    }
     /// シミュレーションの GPU コマンド（外力予測・衝突・拘束解決・速度更新）をエンコーダーに記録する
     pub(crate) fn encode_simulation_steps(&self, encoder: &mut wgpu::CommandEncoder, dt: f32, substeps: u32) {
         if self.num_vertices == 0 {
@@ -430,7 +503,7 @@ impl GpuClothSimulator {
 
     /// 非同期に提出された適応サブステップ用の頂点座標を回収し、最大変位を更新する（ノンブロッキング）
     pub(crate) fn poll_adaptive_displacement(&mut self) {
-        if !self.enable_adaptive_substep {
+        if !self.enable_adaptive_substep || self.context.is_device_lost() {
             return;
         }
 
@@ -626,7 +699,7 @@ impl GpuClothSimulator {
     }
 
     pub(crate) fn step_raw(&mut self, dt: f32, substeps: u32) -> u32 {
-        if self.num_vertices == 0 {
+        if self.num_vertices == 0 || self.context.is_device_lost() {
             return 0;
         }
 
@@ -702,7 +775,7 @@ impl GpuClothSimulator {
     }
 
     pub(crate) fn step_single_substep_raw(&mut self, dt_sub: f32) {
-        if self.num_vertices == 0 {
+        if self.num_vertices == 0 || self.context.is_device_lost() {
             return;
         }
 
@@ -738,7 +811,7 @@ impl GpuClothSimulator {
     }
 
     pub(crate) fn instant_drape_raw(&mut self, total_substeps: u32, drape_damping: f32) -> u32 {
-        if self.num_vertices == 0 || total_substeps == 0 {
+        if self.num_vertices == 0 || total_substeps == 0 || self.context.is_device_lost() {
             return 0;
         }
 
@@ -786,7 +859,7 @@ impl GpuClothSimulator {
 
     /// シミュレーションを非同期に 1 フレーム進行する（ステージングバッファへコピーし map_async 発行、CPUブロックなし）
     pub fn step_async(&mut self, dt: f32, substeps: u32) {
-        if self.num_vertices == 0 {
+        if self.num_vertices == 0 || self.context.is_device_lost() {
             return;
         }
         if self.debug_recorder.is_recording() {
@@ -836,11 +909,13 @@ impl GpuClothSimulator {
             self.context.queue.submit(Some(encoder.finish()));
 
             let slice = active_staging.slice(..compact_size);
-            let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
+            let status = Arc::new(AtomicU8::new(0));
+            let status_cb = Arc::clone(&status);
             slice.map_async(wgpu::MapMode::Read, move |v| {
-                let _ = sender.send(v);
+                let code = if v.is_ok() { 1 } else { 2 };
+                status_cb.store(code, Ordering::Release);
             });
-            self.async_receiver = Some(receiver);
+            self.async_receiver = Some(status);
         } else {
             let buffer_size = (self.num_vertices as u64) * std::mem::size_of::<GpuVertex>() as u64;
             let active_staging = &self.staging_buffers[self.staging_idx];
@@ -854,11 +929,13 @@ impl GpuClothSimulator {
             self.context.queue.submit(Some(encoder.finish()));
 
             let slice = active_staging.slice(..buffer_size);
-            let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
+            let status = Arc::new(AtomicU8::new(0));
+            let status_cb = Arc::clone(&status);
             slice.map_async(wgpu::MapMode::Read, move |v| {
-                let _ = sender.send(v);
+                let code = if v.is_ok() { 1 } else { 2 };
+                status_cb.store(code, Ordering::Release);
             });
-            self.async_receiver = Some(receiver);
+            self.async_receiver = Some(status);
         }
 
         self.async_pending = true;
@@ -880,9 +957,8 @@ impl GpuClothSimulator {
 
         let read_idx = 1 - self.staging_idx;
 
-        if let Some(receiver) = self.async_receiver.take() {
-            self.context.device.poll(wgpu::Maintain::Wait);
-            if let Some(Ok(())) = pollster::block_on(receiver.receive()) {
+        if let Some(status) = self.async_receiver.take() {
+            if self.wait_for_map_status(&status, "GPU非同期頂点リードバック") {
                 if self.enable_compact_readback {
                     let compact_size = (self.num_vertices as u64) * 3 * 4;
                     let slice = self.compact_staging_buffers[read_idx].slice(..compact_size);
@@ -931,7 +1007,7 @@ impl GpuClothSimulator {
 
     /// GPU から頂点データを読み出す
     pub fn read_vertices(&self) -> Vec<GpuVertex> {
-        if self.num_vertices == 0 {
+        if self.num_vertices == 0 || self.context.is_device_lost() {
             return Vec::new();
         }
 
@@ -952,18 +1028,8 @@ impl GpuClothSimulator {
         self.context.queue.submit(Some(encoder.finish()));
 
         let slice = self.staging_buffer.slice(..buffer_size);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |v| {
-            let _ = sender.send(v);
-        });
-
-        self.context.device.poll(wgpu::Maintain::Wait);
-        match pollster::block_on(receiver.receive()) {
-            Some(Ok(())) => {}
-            other => {
-                eprintln!("[TareminCloth] GPU 頂点リードバックに失敗しました (read_vertices): {:?}", other);
-                return Vec::new();
-            }
+        if !self.map_and_wait(slice, "GPU 頂点リードバック (read_vertices)") {
+            return Vec::new();
         }
 
         let data = slice.get_mapped_range();
@@ -1113,7 +1179,7 @@ impl GpuClothSimulator {
 
     /// GPUから直接頂点座標を読み出す
     pub(crate) fn read_positions_gpu(&self, out: &mut [f32]) {
-        if self.num_vertices == 0 {
+        if self.num_vertices == 0 || self.context.is_device_lost() {
             return;
         }
 
@@ -1135,18 +1201,8 @@ impl GpuClothSimulator {
             self.context.queue.submit(Some(encoder.finish()));
 
             let slice = self.compact_staging_buffers[0].slice(..compact_size);
-            let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-            slice.map_async(wgpu::MapMode::Read, move |v| {
-                let _ = sender.send(v);
-            });
-
-            self.context.device.poll(wgpu::Maintain::Wait);
-            match pollster::block_on(receiver.receive()) {
-                Some(Ok(())) => {}
-                other => {
-                    eprintln!("[TareminCloth] GPU 座標コンパクトリードバックに失敗しました: {:?}", other);
-                    return;
-                }
+            if !self.map_and_wait(slice, "GPU 座標コンパクトリードバック") {
+                return;
             }
 
             let data = slice.get_mapped_range();
@@ -1174,18 +1230,8 @@ impl GpuClothSimulator {
             self.context.queue.submit(Some(encoder.finish()));
 
             let slice = self.staging_buffer.slice(..buffer_size);
-            let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-            slice.map_async(wgpu::MapMode::Read, move |v| {
-                let _ = sender.send(v);
-            });
-
-            self.context.device.poll(wgpu::Maintain::Wait);
-            match pollster::block_on(receiver.receive()) {
-                Some(Ok(())) => {}
-                other => {
-                    eprintln!("[TareminCloth] GPU 座標リードバックに失敗しました: {:?}", other);
-                    return;
-                }
+            if !self.map_and_wait(slice, "GPU 座標リードバック") {
+                return;
             }
 
             let data = slice.get_mapped_range();
@@ -1232,6 +1278,9 @@ impl GpuClothSimulator {
 
     /// ストレージバッファの先頭 size バイトをブロッキング読戻す (内部用)
     fn read_storage_buffer(&self, src: &wgpu::Buffer, size: u64) -> Vec<u8> {
+        if self.context.is_device_lost() {
+            return Vec::new();
+        }
         let staging = self.context.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("Debug Readback Staging"),
             size: size.max(4),
@@ -1249,17 +1298,8 @@ impl GpuClothSimulator {
         self.context.queue.submit(Some(encoder.finish()));
 
         let slice = staging.slice(..size.max(4));
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |v| {
-            let _ = sender.send(v);
-        });
-        self.context.device.poll(wgpu::Maintain::Wait);
-        match pollster::block_on(receiver.receive()) {
-            Some(Ok(())) => {}
-            other => {
-                eprintln!("[TareminCloth] GPU ストレージバッファリードバックに失敗しました: {:?}", other);
-                return Vec::new();
-            }
+        if !self.map_and_wait(slice, "GPU ストレージバッファリードバック") {
+            return Vec::new();
         }
 
         let data = slice.get_mapped_range();
@@ -1471,7 +1511,8 @@ impl GpuClothSimulator {
     /// 戻り値: 取得したフレーム数
     pub fn fetch_buffered_positions(&mut self, out: &mut [f32]) -> u32 {
         let count = self.buffered_frame_count;
-        if count == 0 || self.num_vertices == 0 {
+        if count == 0 || self.num_vertices == 0 || self.context.is_device_lost() {
+            self.buffered_frame_count = 0;
             return 0;
         }
 
@@ -1492,19 +1533,9 @@ impl GpuClothSimulator {
         self.context.queue.submit(Some(encoder.finish()));
 
         let slice = self.buffered_staging_buffer.slice(..total_size);
-        let (sender, receiver) = futures_intrusive::channel::shared::oneshot_channel();
-        slice.map_async(wgpu::MapMode::Read, move |v| {
-            let _ = sender.send(v);
-        });
-
-        self.context.device.poll(wgpu::Maintain::Wait);
-        match pollster::block_on(receiver.receive()) {
-            Some(Ok(())) => {}
-            other => {
-                eprintln!("[TareminCloth] GPU バッファードフレームリードバックに失敗しました: {:?}", other);
-                self.buffered_frame_count = 0;
-                return 0;
-            }
+        if !self.map_and_wait(slice, "GPU バッファードフレームリードバック") {
+            self.buffered_frame_count = 0;
+            return 0;
         }
 
         let data = slice.get_mapped_range();

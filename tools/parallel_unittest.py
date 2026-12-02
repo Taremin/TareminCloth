@@ -84,6 +84,7 @@ _HEAVY_TEST_FILES: Tuple[str, ...] = (
     "test_mesh_triangle_cluster_culling.py",
     "test_sewing_lock_distance.py",
     "test_wrinkle_field_standalone.py",
+    "test_pattern_workflow_showcase.py",
 )
 _HEAVY_INDEX: Dict[str, int] = {name: idx for idx, name in enumerate(_HEAVY_TEST_FILES)}
 
@@ -194,6 +195,10 @@ _GPU_IDENTIFIERS = frozenset(
         "ClothSimulator",
         "ClothSimulatorCore",
         "ClothReplayer",
+        "ClothGuiClient",
+        "get_gui_client",
+        "run_garment_workflow",
+        "taremin_cloth_gui",
         "GpuSdfBaker",
         "MeshSdfBaker",
         "bake_bone_sdf",
@@ -213,11 +218,31 @@ _GPU_IDENTIFIERS = frozenset(
 )
 
 
+def _has_comment_directive(text: str, directive: str) -> bool:
+    """実コメントトークンのみに限定して `# <directive>` ディレクティブを検出する（docstring・文字列・解説文誤爆防止）。"""
+    import tokenize
+
+    target_re = re.compile(rf"^#\s*{re.escape(directive)}(?:\s|$)")
+    try:
+        tokens = tokenize.generate_tokens(io.StringIO(text).readline)
+        for tok in tokens:
+            if tok.type == tokenize.COMMENT and target_re.match(tok.string):
+                return True
+        return False
+    except (tokenize.TokenError, IndentationError):
+        for line in text.splitlines():
+            if target_re.match(line.lstrip()):
+                return True
+        return False
+
+
 def _uses_gpu(text: str) -> bool:
-    """AST 走査により実際に GPU 実行 API・ラッパーを参照しているか判定する。
+    """AST 走査および明示コメントディレクティブにより GPU 実行 API・ラッパーを参照しているか判定する。
 
     docstring・コメント・テスト用ダミー文字列・@patch("...") モック文字列では True にしない。
     """
+    if _has_comment_directive(text, "parallel: gpu"):
+        return True
     try:
         tree = ast.parse(text)
     except SyntaxError:
@@ -952,6 +977,11 @@ def _run_with_worker_pool(
         env["PYTHONUNBUFFERED"] = "1"
         env["TEMP"] = str(w_tmp)
         env["TMP"] = str(w_tmp)
+        if gpu_worker_ids is not None:
+            if state._is_gpu_worker(wid):
+                env.pop("TAREMIN_CLOTH_FORBID_GPU", None)
+            else:
+                env["TAREMIN_CLOTH_FORBID_GPU"] = "1"
         env.update(extra_env)
         log_fp = open(log_path, "w", encoding="utf-8", errors="replace")
         proc = subprocess.Popen(
