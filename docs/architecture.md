@@ -1266,6 +1266,11 @@ graph TD
    - 寸法線表示（Lキートグル）、ノッチ描画・辺上プレビュー描画（`EdgePointPreviewState` / 後方互換 `NotchPreviewState` に基づき、`NotchTool` ホバー・`SelectTool` ノッチドラッグ・`SplitEdgeTool` 及び `SelectTool` `Ctrl` ホバー時に形状別マーカー（ノッチ形状 または 法線分割ガイド線＋円）、スナップ種別バッジ、分割後前後区間長を表示し、重なる既存 `dimension_text` を内部線含め抑止）、内部線描画、下絵画像（参考画像）に対応。下絵画像本体（`DrawCommandKind.IMAGE`）は背景グリッド線の背面に、境界枠線（`POLYLINE`）はグリッド前面に配置される。
    - `PatternCanvasRenderer`: Blender 3Dビューポートの `POST_PIXEL` コールバックで `gpu` / `blf` API を用いて描画（凹多角形は `triangulate_polygon_2d` による耳刈り分割）。下絵画像は組み込みシェーダー `IMAGE_COLOR` と `gpu.texture.from_image` を用いてアルファブレンド描画し、`bpy.data.images` データブロック名キャッシュ・失敗パス負キャッシュ・`size <= 0` ガード・`clear_image_cache` による明示無効化を備える。
    - Blender統合・Nパネル連携（`ops/pattern.py`, `panels.py`, `utils/view3d.py`）: モーダル中はアクティブセッション（`get_active_pattern_editor_controller`）経由で参照画像の読込・表示切替（`toggle_reference_image`）・削除（`clear_reference_image`）・JSON入出力の変更を即時反映し、UIクローム領域（`UI`/`TOOLS`/`HEADER`）上のマウス操作は `is_mouse_over_viewport_chrome` により `PASS_THROUGH` してNパネルと併用可能。
+   - 対象アーマチュアの明示指定と単一ソース解決（`properties.py`, `utils/view3d.py`, `ops/pattern.py`, `panels.py`, `pattern/editor.py`, `pattern/cards.py`, `pattern/renderer.py`, `pattern/build.py`）:
+     - `Scene.taremin_pattern_armature`（`PointerProperty`）を正本としてパターン単位の対象アーマチュアを保持し、`Document` JSON には保存しないことで Blender 内のリネーム追従と別キャラへの JSON ポータビリティを両立する。
+     - `resolve_pattern_armature` により、明示指定済み（`EXPLICIT`）、未指定かつシーン内アーマチュア（表示・非表示問わず）が 1 体のみ（`AUTO`）、0 体（`NONE`）、2 体以上（`AMBIGUOUS`・自動選択せず要明示指定）を単一ルールで解決し、`extract_armature_bones_for_canvas` で現在姿勢（`pose.bones` / `data.bones`）の全ボーンをワールド座標抽出する。
+     - Nパネルに対象アーマチュアピッカーおよび `Auto` / 複数検出警告を表示し、エディタ HUD ヘッダーへも参照状態バッジを表示する。ピースカードの `Bone` 行には Pick Bone（行クリック / `B`）に加えて `[List]` ボタン（`Shift+B`）を配備し、`TAREMIN_OT_pattern_select_bone`（`invoke_search_popup`）からインクリメンタル検索・解除できる。
+     - 対象アーマチュアに存在しない `target_bone` は文字列を削除せず保持したままカード上で `(Missing)` 警告表示とし、3D ビルド時は `collect_missing_target_bones` で検知して非ボーン配置フォールバック＋警告通知を行う。`PointerProperty` の `update` コールバックおよび `depsgraph_update_post` / `frame_change_post` ハンドラにより、アーマチュア切替やポーズ・フレーム変更を差分ベースで軽量追従する。
 5. **非破壊3Dメッシュ統合ビルド (`build_types.py`, `build.py`)**:
    - オブジェクトを削除・再生成せず、`clear_simulators()` 後に `mesh.clear_geometry()` と `mesh.from_pydata()` でジオメトリのみ In-Place 更新。
    - 既存オブジェクトのマテリアル、モディファイア、物理設定を維持し、既存のユーザー頂点グループ（`Cloth_Pin` 等）は旧 `UVMap_Pattern` 上の 2D 重心座標補間により新トポロジーへ自動引き継ぎする。

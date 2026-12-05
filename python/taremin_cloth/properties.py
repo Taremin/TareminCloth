@@ -1544,6 +1544,26 @@ class TareminWrinkleCurveSettings(bpy.types.PropertyGroup):
     )
 
 
+def _poll_pattern_armature(_self, obj) -> bool:
+    """2Dパターンエディタの対象アーマチュアとして Armature オブジェクトのみを許可する."""
+    return obj is not None and getattr(obj, "type", None) == 'ARMATURE'
+
+
+def _on_pattern_armature_updated(_self, context) -> None:
+    """Nパネル等で対象アーマチュアが変更された際、起動中のパターンエディタへ即時同期する."""
+    try:
+        from .ops.pattern import sync_active_pattern_editor_armature
+
+        sync_active_pattern_editor_armature(context=context, scene=_self, force_redraw=True)
+    except Exception as exc:
+        try:
+            from .utils.logger import logger
+
+            logger.warning(f"[Pattern] Failed to sync pattern armature on property update: {exc}")
+        except Exception:
+            pass
+
+
 def register():
     for cls in (
         TareminClothElasticGroup,
@@ -1596,9 +1616,18 @@ def register():
         default=False,
         options={'SKIP_SAVE'},
     )
+    bpy.types.Scene.taremin_pattern_armature = PointerProperty(
+        name="Pattern Armature",
+        description="Target armature for 2D pattern bone placement and preview (auto-selected when only one armature exists in scene)",
+        type=bpy.types.Object,
+        poll=_poll_pattern_armature,
+        update=_on_pattern_armature_updated,
+    )
 
 
 def unregister():
+    if hasattr(bpy.types.Scene, "taremin_pattern_armature"):
+        del bpy.types.Scene.taremin_pattern_armature
     if hasattr(bpy.types.Scene, "taremin_pattern_editor_active"):
         del bpy.types.Scene.taremin_pattern_editor_active
     if hasattr(bpy.types.Scene, "taremin_pattern_document"):

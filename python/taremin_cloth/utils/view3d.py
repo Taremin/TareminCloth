@@ -5,12 +5,25 @@ Blenderの画面再描画要求およびアニメーション再生停止を一�
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Any
 
 try:
     import bpy
 except ImportError:
     bpy = None
+
+PATTERN_ARMATURE_STATUSES: tuple[str, ...] = ("EXPLICIT", "AUTO", "NONE", "AMBIGUOUS")
+
+
+@dataclass(frozen=True)
+class PatternArmatureResolution:
+    """パターンエディタが参照する対象アーマチュアの解決結果."""
+
+    status: str
+    armature: Any = None
+    armature_name: str = ""
+    candidate_names: tuple[str, ...] = ()
 
 
 def tag_redraw_view3d(context=None, *, extra_area_types=None):
@@ -193,39 +206,102 @@ def zoom_region_3d(
         pass
 
 
-def extract_armature_bones_for_canvas(
-    scene: bpy.types.Scene,
+def resolve_pattern_armature(
+    scene: Any,
     *,
     armature_name: str = "",
-) -> dict[str, Any]:
-    """シーン内のアーマチュアからボーンのワールド3D座標情報 (BoneInfo3D) を抽出する."""
+) -> PatternArmatureResolution:
+    """シーン内の対象アーマチュアを単一ルールで解決する.
+
+    優先順位:
+    1. 引数 ``armature_name`` の明示指定（後方互換・CLI用途）
+    2. ``scene.taremin_pattern_armature`` の明示指定（シーン内に存在する場合のみ有効）
+    3. シーン内のアーマチュア（表示・非表示問わず）が 1 体のみなら自動採用 (``AUTO``)
+    4. 0 体なら ``NONE``、2 体以上なら ``AMBIGUOUS``
+    """
+    if scene is None:
+        return PatternArmatureResolution(status="NONE")
+
+    scene_objs = getattr(scene, "objects", None)
+    if scene_objs is None:
+        return PatternArmatureResolution(status="NONE")
+
+    obj_list = list(scene_objs.values()) if hasattr(scene_objs, "values") else list(scene_objs)
+    armatures = [obj for obj in obj_list if getattr(obj, "type", None) == 'ARMATURE']
+    candidate_names = tuple(str(getattr(obj, "name", "")) for obj in armatures)
+
+    if armature_name:
+        for obj in armatures:
+            if getattr(obj, "name", "") == armature_name:
+                return PatternArmatureResolution(
+                    status="EXPLICIT",
+                    armature=obj,
+                    armature_name=str(getattr(obj, "name", "")),
+                    candidate_names=candidate_names,
+                )
+
+    explicit = getattr(scene, "taremin_pattern_armature", None)
+    if explicit is not None and getattr(explicit, "type", None) == 'ARMATURE':
+        explicit_name = getattr(explicit, "name", None)
+        matched = next(
+            (
+                obj
+                for obj in armatures
+                if obj is explicit or (explicit_name is not None and getattr(obj, "name", None) == explicit_name)
+            ),
+            None,
+        )
+        if matched is not None:
+            return PatternArmatureResolution(
+                status="EXPLICIT",
+                armature=matched,
+                armature_name=str(getattr(matched, "name", "")),
+                candidate_names=candidate_names,
+            )
+
+    if len(armatures) == 1:
+        arm_obj = armatures[0]
+        return PatternArmatureResolution(
+            status="AUTO",
+            armature=arm_obj,
+            armature_name=str(getattr(arm_obj, "name", "")),
+            candidate_names=candidate_names,
+        )
+    if len(armatures) >= 2:
+        return PatternArmatureResolution(
+            status="AMBIGUOUS",
+            armature=None,
+            armature_name="",
+            candidate_names=candidate_names,
+        )
+    return PatternArmatureResolution(
+        status="NONE",
+        armature=None,
+        armature_name="",
+        candidate_names=candidate_names,
+    )
+
+
+def extract_bones_from_armature_object(arm_obj: Any) -> dict[str, Any]:
+    """指定された単一アーマチュアオブジェクトから全ボーンのワールド3D座標情報 (BoneInfo3D) を抽出する."""
     bones_map: dict[str, Any] = {}
+    if arm_obj is None or getattr(arm_obj, "type", None) != 'ARMATURE':
+        return bones_map
+
     try:
-        import bpy
         from ..pattern.session import BoneInfo3D
 
-        arm_obj = None
-        if armature_name and armature_name in scene.objects:
-            arm_obj = scene.objects[armature_name]
-        elif scene.objects:
-            # アクティブオブジェクトがアーマチュアなら最優先
-            act = bpy.context.view_layer.objects.active if hasattr(bpy.context, "view_layer") else None
-            if act and act.type == 'ARMATURE':
-                arm_obj = act
-            else:
-                for obj in scene.objects:
-                    if obj.type == 'ARMATURE':
-                        arm_obj = obj
-                        break
-
-        if not arm_obj or not arm_obj.data:
+        arm_data = getattr(arm_obj, "data", None)
+        if not arm_data:
             return bones_map
 
         mat = arm_obj.matrix_world
-        # ポーズボーンがあれば優先、なければデータボーン
-        bones_source = arm_obj.pose.bones if arm_obj.pose else arm_obj.data.bones
+        pose = getattr(arm_obj, "pose", None)
+        pose_bones = getattr(pose, "bones", None) if pose else None
+        bones_source = pose_bones if pose_bones else getattr(arm_data, "bones", ())
+        bone_iter = bones_source.values() if hasattr(bones_source, "values") else bones_source
 
-        for b in bones_source:
+        for b in bone_iter:
             h_w = mat @ b.head
             t_w = mat @ b.tail
             bone_data = getattr(b, "bone", b)
@@ -243,11 +319,26 @@ def extract_armature_bones_for_canvas(
                 radius=r,
             )
             bones_map[b.name] = b_info
-
     except Exception:
         pass
 
     return bones_map
+
+
+def extract_armature_bones_for_canvas(
+    scene: Any,
+    *,
+    armature_name: str = "",
+    armature_obj: Any = None,
+) -> dict[str, Any]:
+    """解決済み対象アーマチュアからボーンのワールド3D座標情報 (BoneInfo3D) を抽出する."""
+    if armature_obj is not None:
+        return extract_bones_from_armature_object(armature_obj)
+
+    res = resolve_pattern_armature(scene, armature_name=armature_name)
+    if res.armature is None:
+        return {}
+    return extract_bones_from_armature_object(res.armature)
 
 
 def is_mouse_over_viewport_chrome(

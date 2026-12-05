@@ -15,9 +15,9 @@ except Exception:
         filepath: str = ""
 
 from .. import i18n
-from .wrinkle import _find_target_armature, find_nearest_bone_to_mouse
+from .wrinkle import find_nearest_bone_to_mouse
 from ..pattern.bridge import load_document_from_scene, save_document_to_scene
-from ..pattern.build import build_garment_mesh_in_place
+from ..pattern.build import build_garment_mesh_in_place, collect_missing_target_bones
 from ..pattern.canvas import PatternCanvasRenderer
 from ..pattern.document import Document
 from ..pattern.editor import EditorController, EditorEvent
@@ -37,6 +37,7 @@ from ..utils.view3d import (
     get_viewport_overlay_offsets,
     is_mouse_over_viewport_chrome,
     pan_region_3d_by_pixels,
+    resolve_pattern_armature,
     stop_animation,
     sync_view2d_from_region_3d,
     tag_redraw_view3d,
@@ -179,6 +180,25 @@ def _has_existing_garment_object(scene) -> bool:
         return False
 
 
+def _is_same_scene(scene_a, scene_b) -> bool:
+    """2つのシーン参照が同一Blenderシーンを指すかポインタ/比較で判定する."""
+    if scene_a is scene_b:
+        return True
+    if scene_a is None or scene_b is None:
+        return False
+    ptr_a = getattr(scene_a, "as_pointer", None)
+    ptr_b = getattr(scene_b, "as_pointer", None)
+    if callable(ptr_a) and callable(ptr_b):
+        try:
+            return ptr_a() == ptr_b()
+        except Exception:
+            pass
+    try:
+        return scene_a == scene_b
+    except Exception:
+        return False
+
+
 def _cleanup_pattern_editor_session(
     op,
     *,
@@ -186,8 +206,8 @@ def _cleanup_pattern_editor_session(
     save_and_build: bool = False,
     save_doc_on_cancel: bool = False,
     reason: str = "",
-) -> None:
-    """型紙エディタセッションの後始末を一元的にかつ冪等に実行する."""
+) -> str:
+    """型紙エディタセッションの後始末を一元的にかつ冪等に実行し、ビルド警告文があれば返す."""
     del reason  # 将来の診断ログ拡張用に理由識別子を受け取る
     global _active_pattern_editor_op, _active_pattern_editor_canvas
 
@@ -196,6 +216,7 @@ def _cleanup_pattern_editor_session(
     canvas = None
     op_scene = None
     initial_doc_json = None
+    build_warn_msg = ""
 
     if op is not None:
         try:
@@ -281,6 +302,7 @@ def _cleanup_pattern_editor_session(
                 if doc_changed or not _has_existing_garment_object(target_scene):
                     try:
                         build_garment_mesh_in_place(ctrl.doc, scene=target_scene)
+                        build_warn_msg = _build_missing_bone_warning_message(ctrl.doc, target_scene)
                     except Exception as exc:
                         logger.warning(f"[Pattern] Auto build on editor close error: {exc}")
             elif save_doc_on_cancel and doc_changed:
@@ -295,6 +317,7 @@ def _cleanup_pattern_editor_session(
             tag_redraw_view3d(context)
         except Exception:
             pass
+    return build_warn_msg
 
 
 def get_active_pattern_editor_controller():
@@ -310,6 +333,76 @@ def get_active_pattern_editor_controller():
     except ReferenceError:
         clear_active_pattern_editor_op()
         return None
+
+
+def _build_missing_bone_warning_message(doc: Document, scene) -> str:
+    """ビルド対象の未解決ボーンまたは複数アーマチュア未選択に関する警告メッセージを返す."""
+    if doc is None or scene is None:
+        return ""
+    res = resolve_pattern_armature(scene)
+    bones = extract_armature_bones_for_canvas(scene, armature_obj=res.armature)
+    missing = collect_missing_target_bones(doc, bones)
+    if not missing:
+        return ""
+
+    if res.status == "AMBIGUOUS":
+        return i18n.trans(
+            "Multiple armatures found without selection; bone placement fell back to non-bone transform."
+        )
+
+    unique_bones = list(dict.fromkeys(b_name for _, b_name in missing))
+    preview = ", ".join(unique_bones[:3])
+    if len(unique_bones) > 3:
+        preview = f"{preview} (+{len(unique_bones) - 3})"
+    return f"{i18n.trans('Missing target bone(s) fell back to non-bone transform')}: {preview}"
+
+
+def sync_active_pattern_editor_armature(
+    *,
+    context=None,
+    scene=None,
+    force_redraw: bool = False,
+) -> bool:
+    """起動中パターンエディタのアーマチュア参照とボーンキャッシュを最新状態に同期する."""
+    op = _active_pattern_editor_op
+    if op is None or not _is_pattern_editor_op_alive(op):
+        return False
+    try:
+        if getattr(op, "_session_closed", False) is True:
+            return False
+        ctrl = getattr(op, "controller", None)
+        if ctrl is None:
+            return False
+
+        op_scene = getattr(op, "_session_scene", None)
+        if scene is not None and op_scene is not None and not _is_same_scene(scene, op_scene):
+            return False
+        target_scene = op_scene or scene or (getattr(context, "scene", None) if context is not None else None)
+        if target_scene is None:
+            return False
+
+        res = resolve_pattern_armature(target_scene)
+        bones = extract_armature_bones_for_canvas(target_scene, armature_obj=res.armature)
+        op.armature_obj = res.armature
+        changed = ctrl.set_armature_state(
+            bones=bones,
+            status=res.status,
+            armature_name=res.armature_name,
+            candidate_count=len(res.candidate_names),
+        )
+        if changed:
+            op.all_bones_data = [b.to_overlay_tuple() for b in bones.values()]
+        if changed or force_redraw:
+            redraw_ctx = context or getattr(bpy, "context", None)
+            if redraw_ctx is not None:
+                tag_redraw_view3d(redraw_ctx)
+        return changed
+    except ReferenceError:
+        clear_active_pattern_editor_op()
+        return False
+    except Exception as exc:
+        logger.warning(f"[Pattern] Failed to sync active pattern editor armature: {exc}")
+        return False
 
 
 def get_active_pattern_canvas():
@@ -558,10 +651,20 @@ class TAREMIN_OT_pattern_editor(Operator):
                 except Exception:
                     pass
 
-            # シーン内アーマチュアからボーン情報を単一ソース (BoneInfo3D) として抽出
-            self.armature_obj = _find_target_armature(context)
-            self.controller.bones = extract_armature_bones_for_canvas(scene)
+            # シーン内アーマチュアから単一ルールで解決しボーン情報 (BoneInfo3D) を抽出
+            arm_res = resolve_pattern_armature(scene)
+            bones = extract_armature_bones_for_canvas(scene, armature_obj=arm_res.armature)
+            self.armature_obj = arm_res.armature
+            self.controller.set_armature_state(
+                bones=bones,
+                status=arm_res.status,
+                armature_name=arm_res.armature_name,
+                candidate_count=len(arm_res.candidate_names),
+            )
+            self.controller.is_dirty = False
             self.all_bones_data = [b.to_overlay_tuple() for b in self.controller.bones.values()]
+            if arm_res.status == "AMBIGUOUS":
+                self.controller.status_message = self.controller._armature_unavailable_message()
 
             # 3Dビューポートの投影スケールを2Dキャンバスへ1:1実寸同期
             if region and rv3d:
@@ -778,6 +881,15 @@ class TAREMIN_OT_pattern_editor(Operator):
         if key:
             logger.debug(f"[Pattern] Modal handle_event returned: consumed={consumed}")
 
+        if self.controller.request_bone_search:
+            self.controller.request_bone_search = False
+            try:
+                bpy.ops.taremin_cloth.pattern_select_bone('INVOKE_DEFAULT')
+            except Exception as exc:
+                logger.warning(f"[Pattern] Failed to open bone search popup: {exc}")
+            tag_redraw_view3d(context)
+            return {'RUNNING_MODAL'}
+
         # Pick Bone モード開始直後の初期ホバーボーン設定
         if self.controller.picking_bone and not self.controller.hovered_bone:
             b_name = find_nearest_bone_to_mouse(
@@ -794,7 +906,12 @@ class TAREMIN_OT_pattern_editor(Operator):
             save_document_to_scene(self.controller.doc, scene=context.scene)
             try:
                 build_garment_mesh_in_place(self.controller.doc, scene=context.scene)
-                self.report({'INFO'}, i18n.trans("Built 3D garment mesh"))
+                warn_msg = _build_missing_bone_warning_message(self.controller.doc, context.scene)
+                if warn_msg:
+                    self.controller.status_message = warn_msg
+                    self.report({'WARNING'}, warn_msg)
+                else:
+                    self.report({'INFO'}, i18n.trans("Built 3D garment mesh"))
             except Exception as e:
                 self.report({'ERROR'}, f"Build failed: {e}")
             tag_redraw_view3d(context)
@@ -822,13 +939,15 @@ class TAREMIN_OT_pattern_editor(Operator):
         return {'PASS_THROUGH'}
 
     def _finish(self, context):
-        _cleanup_pattern_editor_session(
+        warn_msg = _cleanup_pattern_editor_session(
             self,
             context=context,
             save_and_build=True,
             reason="finished",
         )
         self.report({'INFO'}, i18n.trans("Closed Pattern Editor"))
+        if warn_msg:
+            self.report({'WARNING'}, warn_msg)
         return {'FINISHED'}
 
     def cancel(self, context):
@@ -859,13 +978,15 @@ class TAREMIN_OT_close_pattern_editor(Operator):
     def execute(self, context):
         op_ref = _active_pattern_editor_op
         if _is_pattern_editor_op_alive(op_ref):
-            _cleanup_pattern_editor_session(
+            warn_msg = _cleanup_pattern_editor_session(
                 op_ref,
                 context=context,
                 save_and_build=True,
                 reason="close_operator",
             )
             self.report({'INFO'}, i18n.trans("Closed Pattern Editor"))
+            if warn_msg:
+                self.report({'WARNING'}, warn_msg)
             return {'FINISHED'}
 
         try:
@@ -880,6 +1001,71 @@ class TAREMIN_OT_close_pattern_editor(Operator):
             reason="close_stale",
         )
         self.report({'INFO'}, i18n.trans("Closed Pattern Editor"))
+        return {'FINISHED'}
+
+
+_BONE_SEARCH_CLEAR_ID = "__CLEAR__"
+_bone_search_items_cache: list[tuple[str, str, str]] = []
+
+
+def _get_bone_search_items(_self, context):
+    """ボーン検索ポップアップ用の EnumProperty アイテム一覧を返す（GC 対策キャッシュ保持）."""
+    global _bone_search_items_cache
+    ctrl = get_active_pattern_editor_controller()
+    if ctrl is not None and ctrl.bones:
+        bone_names = list(ctrl.bones.keys())
+    else:
+        sc = getattr(context, "scene", None) if context is not None else None
+        bones_map = extract_armature_bones_for_canvas(sc) if sc is not None else {}
+        bone_names = list(bones_map.keys())
+
+    items: list[tuple[str, str, str]] = [
+        (
+            _BONE_SEARCH_CLEAR_ID,
+            i18n.trans("(None / Clear)"),
+            i18n.trans("Clear target bone assignment"),
+        )
+    ]
+    for name in bone_names:
+        items.append((name, name, ""))
+    _bone_search_items_cache = items
+    return _bone_search_items_cache
+
+
+class TAREMIN_OT_pattern_select_bone(Operator):
+    """対象アーマチュアのボーン一覧から検索して選択中ピースへ割り当てるオペレーター"""
+
+    bl_idname = "taremin_cloth.pattern_select_bone"
+    bl_label = "Select Target Bone"
+    bl_description = "Search and assign a target bone from the pattern armature to selected pieces"
+    bl_translation_context = i18n.CONTEXT
+    bl_property = "bone_name"
+
+    bone_name: EnumProperty(
+        name="Target Bone",
+        description="Bone to assign to the selected pattern pieces",
+        items=_get_bone_search_items,
+    )
+
+    @classmethod
+    def poll(cls, context):
+        ctrl = get_active_pattern_editor_controller()
+        return bool(ctrl and ctrl.bones and ctrl.selection.piece_ids)
+
+    def invoke(self, context, event):
+        wm = getattr(context, "window_manager", None)
+        if wm is not None and hasattr(wm, "invoke_search_popup"):
+            wm.invoke_search_popup(self)
+            return {'RUNNING_MODAL'}
+        return {'CANCELLED'}
+
+    def execute(self, context):
+        ctrl = get_active_pattern_editor_controller()
+        if ctrl is None:
+            return {'CANCELLED'}
+        target = "" if self.bone_name == _BONE_SEARCH_CLEAR_ID else str(self.bone_name or "")
+        ctrl.assign_target_bone_to_selected_pieces(target)
+        tag_redraw_view3d(context)
         return {'FINISHED'}
 
 
@@ -947,6 +1133,9 @@ class TAREMIN_OT_build_garment(Operator):
                 pass
             tag_redraw_view3d(context)
             self.report({'INFO'}, i18n.trans("Successfully built garment mesh: %s") % obj.name)
+            warn_msg = _build_missing_bone_warning_message(doc, context.scene)
+            if warn_msg:
+                self.report({'WARNING'}, warn_msg)
             return {'FINISHED'}
         except Exception as e:
             self.report({'ERROR'}, i18n.trans("Failed to build garment: %s") % str(e))
@@ -2165,13 +2354,37 @@ def _on_pattern_editor_load_post(_dummy=None) -> None:
     )
 
 
+@_persistent
+def _on_pattern_editor_depsgraph_update(scene, _depsgraph=None) -> None:  # audit: allow-positional
+    """Depsgraph更新時に起動中パターンエディタのアーマチュア・ポーズ情報を追従同期する."""
+    if _active_pattern_editor_op is None:
+        return
+    try:
+        sync_active_pattern_editor_armature(scene=scene)
+    except Exception as exc:
+        logger.warning(f"[Pattern] Depsgraph armature sync error: {exc}")
+
+
+@_persistent
+def _on_pattern_editor_frame_change(scene, _depsgraph=None) -> None:  # audit: allow-positional
+    """フレーム変更時に起動中パターンエディタのボーン姿勢を追従同期する."""
+    if _active_pattern_editor_op is None:
+        return
+    try:
+        sync_active_pattern_editor_armature(scene=scene)
+    except Exception as exc:
+        logger.warning(f"[Pattern] Frame change armature sync error: {exc}")
+
+
 def register_pattern_editor_handlers() -> None:
-    """パターンエディタのファイル読込前後ハンドラを登録する."""
+    """パターンエディタのファイル読込前後および同期ハンドラを登録する."""
     handlers = getattr(getattr(bpy, "app", None), "handlers", None)
     if handlers:
         for attr_name, fn in (
             ("load_pre", _on_pattern_editor_load_pre),
             ("load_post", _on_pattern_editor_load_post),
+            ("depsgraph_update_post", _on_pattern_editor_depsgraph_update),
+            ("frame_change_post", _on_pattern_editor_frame_change),
         ):
             handler_list = getattr(handlers, attr_name, None)
             if handler_list is not None and hasattr(handler_list, "append"):
@@ -2187,7 +2400,7 @@ def register_pattern_editor_handlers() -> None:
 
 
 def unregister_pattern_editor_handlers() -> None:
-    """パターンエディタのアクティブセッションを終了し、読込前後ハンドラを解除する."""
+    """パターンエディタのアクティブセッションを終了し、登録済みハンドラを解除する."""
     _cleanup_pattern_editor_session(
         _active_pattern_editor_op,
         context=getattr(bpy, "context", None),
@@ -2199,6 +2412,8 @@ def unregister_pattern_editor_handlers() -> None:
         for attr_name, fn in (
             ("load_pre", _on_pattern_editor_load_pre),
             ("load_post", _on_pattern_editor_load_post),
+            ("depsgraph_update_post", _on_pattern_editor_depsgraph_update),
+            ("frame_change_post", _on_pattern_editor_frame_change),
         ):
             handler_list = getattr(handlers, attr_name, None)
             if handler_list is not None and hasattr(handler_list, "remove"):
@@ -2212,6 +2427,7 @@ def unregister_pattern_editor_handlers() -> None:
 classes = (
     TAREMIN_OT_pattern_editor,
     TAREMIN_OT_close_pattern_editor,
+    TAREMIN_OT_pattern_select_bone,
     TAREMIN_OT_export_pattern_json,
     TAREMIN_OT_import_pattern_json,
     TAREMIN_OT_set_reference_image,

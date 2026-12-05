@@ -440,7 +440,7 @@ class TestPatternPhase32(unittest.TestCase):
             with patch.object(pattern_ops, "is_interactive_active", return_value=False), \
                     patch.object(pattern_ops, "stop_animation"), \
                     patch.object(pattern_ops, "load_document_from_scene", return_value=initial_doc), \
-                    patch.object(pattern_ops, "_find_target_armature", return_value=None), \
+                    patch.object(pattern_ops, "resolve_pattern_armature", return_value=SimpleNamespace(status="NONE", armature=None, armature_name="", candidate_names=())), \
                     patch.object(pattern_ops, "extract_armature_bones_for_canvas", return_value={}), \
                     patch.object(pattern_ops, "sync_view2d_from_region_3d"), \
                     patch.object(pattern_ops, "get_viewport_overlay_offsets", return_value=(0.0, 0.0, 0.0, 0.0)), \
@@ -468,7 +468,7 @@ class TestPatternPhase32(unittest.TestCase):
             with patch.object(pattern_ops, "is_interactive_active", return_value=False), \
                     patch.object(pattern_ops, "stop_animation"), \
                     patch.object(pattern_ops, "load_document_from_scene", return_value=doc2), \
-                    patch.object(pattern_ops, "_find_target_armature", return_value=None), \
+                    patch.object(pattern_ops, "resolve_pattern_armature", return_value=SimpleNamespace(status="NONE", armature=None, armature_name="", candidate_names=())), \
                     patch.object(pattern_ops, "extract_armature_bones_for_canvas", return_value={}), \
                     patch.object(pattern_ops, "sync_view2d_from_region_3d"), \
                     patch.object(pattern_ops, "get_viewport_overlay_offsets", return_value=(0.0, 0.0, 0.0, 0.0)), \

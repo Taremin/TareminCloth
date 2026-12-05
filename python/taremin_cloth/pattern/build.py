@@ -209,3 +209,16 @@ def build_garment_mesh_in_place(
                 obj.taremin_cloth.active_elastic_group_index = len(groups) - 1
 
     return obj
+
+
+def collect_missing_target_bones(
+    doc: Document,
+    bones: Optional[dict[str, Any]],
+) -> list[tuple[str, str]]:
+    """ドキュメント内で対象アーマチュアに存在しない target_bone を持つ (piece_name, bone_name) 一覧を返す."""
+    missing: list[tuple[str, str]] = []
+    for pid, piece in doc.pieces.items():
+        pl = doc.placements.get(pid)
+        if pl and pl.target_bone and (not bones or pl.target_bone not in bones):
+            missing.append((piece.name, pl.target_bone))
+    return missing

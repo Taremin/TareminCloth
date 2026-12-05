@@ -556,6 +556,11 @@ class TestPatternMultiTransform(unittest.TestCase):
         self.assertAlmostEqual(self.doc.placements[p2.id].bone_angle_deg, 90.0, places=3)
 
         # 4. Pick Bone モードで両ピースの target_bone が一括更新され、1回 Undo で戻ること
+        from taremin_cloth.pattern.session import BoneInfo3D
+        self.ctrl.bones = {
+            "Spine": BoneInfo3D(name="Spine", head_3d=(0.0, 0.0, 0.8), tail_3d=(0.0, 0.0, 1.2)),
+            "Chest": BoneInfo3D(name="Chest", head_3d=(0.0, 0.0, 1.2), tail_3d=(0.0, 0.0, 1.5)),
+        }
         tb_rect = layout.card_fields["target_bone"]
         self.ctrl.handle_event(EditorEvent(screen_pos=(tb_rect.x + 5.0, tb_rect.y + 5.0), is_press=True, button="LEFT"))
         self.assertTrue(self.ctrl.picking_bone)

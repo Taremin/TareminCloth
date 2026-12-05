@@ -80,6 +80,25 @@ def _draw_pattern_drafting_box(layout, context) -> None:
         )
     row_main.operator("taremin_cloth.build_garment", text=i18n.trans("Build 3D Garment"), icon='MOD_CLOTH')
 
+    if hasattr(scene, "taremin_pattern_armature"):
+        row_arm = box_pattern.row(align=True)
+        row_arm.prop(scene, "taremin_pattern_armature", text=i18n.trans("Armature"))
+        from .utils.view3d import resolve_pattern_armature
+
+        arm_res = resolve_pattern_armature(scene)
+        if arm_res.status == "AUTO" and arm_res.armature_name:
+            box_pattern.label(
+                text=f"{i18n.trans('Auto')}: {arm_res.armature_name}",
+                icon='ARMATURE_DATA',
+            )
+        elif arm_res.status == "AMBIGUOUS":
+            warn_row = box_pattern.row()
+            warn_row.alert = True
+            warn_row.label(
+                text=i18n.trans("Multiple armatures found: please select one"),
+                icon='ERROR',
+            )
+
     row_io = box_pattern.row(align=True)
     row_io.operator("taremin_cloth.import_pattern_json", text=i18n.trans("Import JSON"), icon='IMPORT')
     row_io.operator("taremin_cloth.export_pattern_json", text=i18n.trans("Export JSON"), icon='EXPORT')

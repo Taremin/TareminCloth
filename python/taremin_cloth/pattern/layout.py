@@ -152,7 +152,13 @@ def compute_hud_layout(
         "target_bone": Rect2D(
             x=info_card.x + 6.0,
             y=(info_card.top - 92.0) - 5.0,
-            w=card_w - 12.0,
+            w=card_w - 12.0 - 40.0 - 4.0,
+            h=field_h,
+        ),
+        "target_bone_list": Rect2D(
+            x=info_card.right - 6.0 - 40.0,
+            y=(info_card.top - 92.0) - 5.0,
+            w=40.0,
             h=field_h,
         ),
         "bone_t": Rect2D(

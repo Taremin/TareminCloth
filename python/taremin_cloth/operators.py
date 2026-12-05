@@ -86,6 +86,7 @@ from .ops import (
     TAREMIN_CLOTH_OT_apply_gui_pose,
     TAREMIN_CLOTH_OT_sync_gui_colliders,
     TAREMIN_OT_close_pattern_editor,
+    TAREMIN_OT_pattern_select_bone,
     is_gui_preview_running,
     get_gui_fps_stats,
     FPSCounter,

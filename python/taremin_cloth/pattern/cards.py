@@ -52,6 +52,38 @@ def _node_kind_label(kind: NodeKind) -> str:
     return trans("Corner")
 
 
+def _truncate_display_units(text: str, *, max_units: int) -> str:
+    """ASCII=1・全角=2の単位幅で文字列を指定上限内に省略する."""
+    total = sum(1 if ord(ch) < 128 else 2 for ch in text)
+    if total <= max_units:
+        return text
+    budget = max(1, max_units - 3)
+    out: list[str] = []
+    used = 0
+    for ch in text:
+        w = 1 if ord(ch) < 128 else 2
+        if used + w > budget:
+            break
+        out.append(ch)
+        used += w
+    return "".join(out) + "..."
+
+
+def _format_bone_display(
+    bone_name: str,
+    bones: Optional[dict[str, Any]],
+    *,
+    show_missing: bool,
+) -> str:
+    """ボーン名の表示文字列を返す。未解決の場合は省略しつつ (Missing) を維持する."""
+    if not bone_name:
+        return trans("None")
+    if show_missing and (bones is None or bone_name not in bones):
+        short_name = _truncate_display_units(bone_name, max_units=12)
+        return f"{short_name} ({trans('Missing')})"
+    return _truncate_display_units(bone_name, max_units=18)
+
+
 def format_selection_card_lines(
     doc: Document,
     selection: SelectionState,
@@ -65,11 +97,13 @@ def format_selection_card_lines(
     has_edge_clipboard: bool = False,
     clipboard_length: float = 0.0,
     bones: Optional[dict[str, Any]] = None,
+    armature_status: str = "",
     active_tool_name: str = "SELECT",
     dart_width: float = 0.02,
 ) -> list[str]:
     """選択中要素（ピース、縫合、ノード、辺等）をHUDカード用のテキスト行リストとして生成する."""
     lines: list[str] = []
+    show_missing = (bones is not None) or (armature_status in ("EXPLICIT", "AUTO", "NONE", "AMBIGUOUS"))
 
     if active_tool_name == "DART":
         lines.append(f"{trans('Dart Width')}: {format_cm(dart_width)}")
@@ -270,7 +304,11 @@ def format_selection_card_lines(
             lines.append(f"{trans('Resolution')}: {format_cm(piece.target_edge_length)}")
             lines.append(f"{trans('Layer')}: {piece.layer_id}")
             pl = doc.placements.get(pid)
-            bone_str = pl.target_bone if (pl and pl.target_bone) else trans("None")
+            bone_str = _format_bone_display(
+                pl.target_bone if (pl and pl.target_bone) else "",
+                bones,
+                show_missing=show_missing,
+            )
             lines.append(f"{trans('Bone')}: {bone_str}")
             bone_t_val = pl.bone_t if pl else 0.5
             lines.append(f"{trans('Bone Pos')}: {int(bone_t_val * 100)}%")
@@ -325,7 +363,16 @@ def format_selection_card_lines(
             layer_str = fmt_uniform([p.layer_id for p in selected_pieces], str)
             pls = [doc.placements.get(p.id) for p in selected_pieces]
             bone_vals = [(pl.target_bone if (pl and pl.target_bone) else "") for pl in pls]
-            bone_str = fmt_uniform(bone_vals, lambda b: b if b else trans("None"))
+            bone_str = fmt_uniform(
+                bone_vals,
+                lambda b: _format_bone_display(b, bones, show_missing=show_missing),
+            )
+            if (
+                bone_str == mixed_lbl
+                and show_missing
+                and any(bool(b) and (bones is None or b not in bones) for b in bone_vals)
+            ):
+                bone_str = f"{mixed_lbl} ({trans('Missing')})"
             bone_t_str = fmt_uniform([pl.bone_t if pl else 0.5 for pl in pls], lambda v: f"{int(v * 100)}%")
             angle_str = fmt_uniform([pl.bone_angle_deg if pl else 0.0 for pl in pls], lambda v: f"{int(v)}°")
             offset_str = fmt_uniform([pl.surface_offset if pl else 0.08 for pl in pls], format_cm)

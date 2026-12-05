@@ -84,6 +84,7 @@ from .wrinkle import (
 from .pattern import (
     TAREMIN_OT_pattern_editor,
     TAREMIN_OT_close_pattern_editor,
+    TAREMIN_OT_pattern_select_bone,
     TAREMIN_OT_export_pattern_json,
     TAREMIN_OT_import_pattern_json,
     TAREMIN_OT_set_reference_image,
@@ -151,6 +152,7 @@ OPERATOR_CLASSES = (
     TAREMIN_CLOTH_OT_clear_wrinkle_curves,
     TAREMIN_OT_pattern_editor,
     TAREMIN_OT_close_pattern_editor,
+    TAREMIN_OT_pattern_select_bone,
     TAREMIN_OT_export_pattern_json,
     TAREMIN_OT_import_pattern_json,
     TAREMIN_OT_set_reference_image,
@@ -166,6 +168,7 @@ __all__ = [
     "OPERATOR_CLASSES",
     "TAREMIN_OT_pattern_editor",
     "TAREMIN_OT_close_pattern_editor",
+    "TAREMIN_OT_pattern_select_bone",
     "TAREMIN_CLOTH_OT_toggle_cloth",
     "TAREMIN_CLOTH_OT_reset_selected",
     "TAREMIN_CLOTH_OT_reset_all",

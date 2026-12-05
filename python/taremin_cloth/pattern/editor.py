@@ -251,6 +251,9 @@ class EditorController:
         self.is_dirty: bool = False
         self.show_lengths: bool = True
         self.bones: dict[str, Any] = {}
+        self.armature_status: str = "NONE"
+        self.armature_name: str = ""
+        self.armature_candidate_count: int = 0
         self.is_dragging_compass: bool = False
         self.drag_compass_before_doc: Optional[Document] = None
 
@@ -272,6 +275,7 @@ class EditorController:
         self.bottom_offset: float = 0.0
         self.request_build: bool = False
         self.request_close: bool = False
+        self.request_bone_search: bool = False
         self.editing_field: Optional[str] = None
         self.editing_buffer: str = ""
         self.dart_width: float = 0.02
@@ -326,6 +330,100 @@ class EditorController:
     @notch_preview.setter
     def notch_preview(self, value: Optional[EdgePointPreviewState]) -> None:
         self.edge_preview = value
+
+    def set_armature_state(
+        self,
+        *,
+        bones: dict[str, Any],
+        status: str,
+        armature_name: str = "",
+        candidate_count: int = 0,
+    ) -> bool:
+        """解決済みアーマチュア状態とボーン辞書を更新する（変化があれば True）."""
+        new_bones = dict(bones or {})
+        cand_count = int(candidate_count)
+        changed = (
+            new_bones != self.bones
+            or status != self.armature_status
+            or armature_name != self.armature_name
+            or cand_count != self.armature_candidate_count
+        )
+        if not changed:
+            return False
+
+        bones_changed = (new_bones != self.bones)
+        prev_status = self.status_message
+        unavailable_msgs = (
+            trans("Multiple armatures found: select target armature in N-Panel"),
+            trans("No armature found in scene"),
+            trans("Selected armature has no bones"),
+        )
+
+        self.bones = new_bones
+        self.armature_status = status
+        self.armature_name = armature_name
+        self.armature_candidate_count = cand_count
+        if bones_changed:
+            self.hovered_bone = ""
+        if not self.bones:
+            self.picking_bone = False
+            self.hovered_bone = ""
+        elif prev_status in unavailable_msgs:
+            self.status_message = ""
+        self.is_dirty = True
+        return True
+
+    def _can_select_bone(self) -> bool:
+        """現在ボーン選択（Pick Bone / 一覧検索）が利用可能か返す."""
+        return bool(self.bones)
+
+    def _armature_unavailable_message(self) -> str:
+        """ボーン選択が利用できない理由の案内メッセージを返す."""
+        if self.armature_status == "AMBIGUOUS":
+            return trans("Multiple armatures found: select target armature in N-Panel")
+        if self.armature_status == "NONE":
+            return trans("No armature found in scene")
+        return trans("Selected armature has no bones")
+
+    def assign_target_bone_to_selected_pieces(
+        self,
+        bone_name: str,
+        *,
+        description: str = "",
+    ) -> bool:
+        """選択中ピースへターゲットボーンを割り当て（空文字で解除）、Undo履歴と対称リンクを同期する."""
+        valid_pids = self._ordered_selected_piece_ids()
+        if not valid_pids:
+            return False
+
+        target = str(bone_name or "")
+        has_change = any(
+            ((pl := self.doc.placements.get(pid)) is None and bool(target))
+            or (pl is not None and pl.target_bone != target)
+            for pid in valid_pids
+        )
+        if not has_change:
+            return False
+
+        before_doc = self.doc.clone()
+        for pid in valid_pids:
+            pl = self._get_or_create_placement(pid)
+            pl.target_bone = target
+        self._sync_linked_pieces(
+            valid_pids,
+            sync_geometry=False,
+            sync_placement=True,
+            sync_props=False,
+            sync_bands=False,
+        )
+        desc = description or (f"Set Target Bone ({target})" if target else "Clear Target Bone")
+        self.history.record_change(
+            description=desc,
+            before_doc=before_doc,
+            after_doc=self.doc,
+        )
+        self.is_dirty = True
+        return True
 
     def register_tool(self, name: str, tool: BaseTool) -> None:
         """ツールを登録する."""
@@ -703,24 +801,10 @@ class EditorController:
             if event.is_press:
                 if event.button == "LEFT":
                     if self.hovered_bone and self.selection.piece_ids:
-                        valid_pids = self._ordered_selected_piece_ids()
-                        if valid_pids:
-                            before_doc = self.doc.clone()
-                            for pid in valid_pids:
-                                pl = self._get_or_create_placement(pid)
-                                pl.target_bone = self.hovered_bone
-                            self._sync_linked_pieces(
-                                valid_pids,
-                                sync_geometry=False,
-                                sync_placement=True,
-                                sync_props=False,
-                                sync_bands=False,
-                            )
-                            self.history.record_change(
-                                description=f"Pick Target Bone ({self.hovered_bone})",
-                                before_doc=before_doc,
-                                after_doc=self.doc,
-                            )
+                        self.assign_target_bone_to_selected_pieces(
+                            self.hovered_bone,
+                            description=f"Pick Target Bone ({self.hovered_bone})",
+                        )
                     self.picking_bone = False
                     self.hovered_bone = ""
                     self.is_dirty = True
@@ -739,28 +823,10 @@ class EditorController:
                     return True
                 elif k in ("X", "DELETE"):
                     if self.selection.piece_ids:
-                        has_bone = any(
-                            (pl := self.doc.placements.get(pid)) is not None and bool(pl.target_bone)
-                            for pid in self.selection.piece_ids
+                        self.assign_target_bone_to_selected_pieces(
+                            "",
+                            description="Clear Target Bone",
                         )
-                        if has_bone:
-                            before_doc = self.doc.clone()
-                            for pid in self.selection.piece_ids:
-                                pl = self.doc.placements.get(pid)
-                                if pl and pl.target_bone:
-                                    pl.target_bone = ""
-                            self._sync_linked_pieces(
-                                self._ordered_selected_piece_ids(),
-                                sync_geometry=False,
-                                sync_placement=True,
-                                sync_props=False,
-                                sync_bands=False,
-                            )
-                            self.history.record_change(
-                                description="Clear Target Bone",
-                                before_doc=before_doc,
-                                after_doc=self.doc,
-                            )
                     self.picking_bone = False
                     self.hovered_bone = ""
                     self.is_dirty = True
@@ -1084,6 +1150,15 @@ class EditorController:
                             if r_tog and r_tog.contains(px, py):
                                 return self.toggle_selected_link_flag(flag_attr)
 
+                    r_list = layout.card_fields.get("target_bone_list")
+                    if r_list and r_list.contains(px, py):
+                        if self._can_select_bone():
+                            self.request_bone_search = True
+                        else:
+                            self.status_message = self._armature_unavailable_message()
+                        self.is_dirty = True
+                        return True
+
                     pl = self._get_or_create_placement(first_pid)
                     has_target_bone = any(
                         (pl_i := self.doc.placements.get(pid)) is not None and bool(pl_i.target_bone)
@@ -1101,7 +1176,10 @@ class EditorController:
                             continue
                         if field_name == "target_bone":
                             # ボーン直接選択（Pick Bone）モードを開始
-                            self.picking_bone = True
+                            if self._can_select_bone():
+                                self.picking_bone = True
+                            else:
+                                self.status_message = self._armature_unavailable_message()
                             self.is_dirty = True
                             return True
                         elif field_name == "placement_preset":
@@ -1567,13 +1645,27 @@ class EditorController:
                 if self.toggle_selected_internal_hole():
                     return True
 
-            # 縫合ボーン巻付けトグル / ボーン選択モードトグル (B)
+            # 縫合ボーン巻付けトグル / ボーン選択モードトグル (B) / ボーン一覧検索 (Shift+B)
             if not event.ctrl and not event.alt and k_up == "B":
-                if self.selection.seam_ids:
+                if event.shift:
+                    if self.selection.piece_ids:
+                        if self._can_select_bone():
+                            self.request_bone_search = True
+                        else:
+                            self.status_message = self._armature_unavailable_message()
+                        self.is_dirty = True
+                        return True
+                elif self.selection.seam_ids:
                     if self.toggle_selected_seams_routing():
                         return True
                 elif self.selection.piece_ids:
-                    self.picking_bone = not self.picking_bone
+                    if self.picking_bone:
+                        self.picking_bone = False
+                        self.hovered_bone = ""
+                    elif self._can_select_bone():
+                        self.picking_bone = True
+                    else:
+                        self.status_message = self._armature_unavailable_message()
                     self.is_dirty = True
                     return True
 

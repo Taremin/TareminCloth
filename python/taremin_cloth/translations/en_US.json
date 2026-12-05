@@ -1252,5 +1252,21 @@
   "Symmetry unlinked": "Symmetry unlinked",
   "Unlink": "Unlink",
   "Unlinked symmetry before cut": "Unlinked symmetry before cut",
-  "Cannot enable sync: piece topologies do not match": "Cannot enable sync: piece topologies do not match"
+  "Cannot enable sync: piece topologies do not match": "Cannot enable sync: piece topologies do not match",
+  "(None / Clear)": "(None / Clear)",
+  "Bone to assign to the selected pattern pieces": "Bone to assign to the selected pattern pieces",
+  "Clear target bone assignment": "Clear target bone assignment",
+  "List": "List",
+  "Missing": "Missing",
+  "Missing target bone(s) fell back to non-bone transform": "Missing target bone(s) fell back to non-bone transform",
+  "Multiple armatures found without selection; bone placement fell back to non-bone transform.": "Multiple armatures found without selection; bone placement fell back to non-bone transform.",
+  "Multiple armatures found: please select one": "Multiple armatures found: please select one",
+  "Multiple armatures found: select target armature in N-Panel": "Multiple armatures found: select target armature in N-Panel",
+  "No armature found in scene": "No armature found in scene",
+  "Pattern Armature": "Pattern Armature",
+  "Search and assign a target bone from the pattern armature to selected pieces": "Search and assign a target bone from the pattern armature to selected pieces",
+  "Select Target Bone": "Select Target Bone",
+  "Select in N-Panel": "Select in N-Panel",
+  "Selected armature has no bones": "Selected armature has no bones",
+  "Target armature for 2D pattern bone placement and preview (auto-selected when only one armature exists in scene)": "Target armature for 2D pattern bone placement and preview (auto-selected when only one armature exists in scene)"
 }

@@ -28,6 +28,29 @@ from .units import format_cm
 from ..i18n import trans
 
 
+def _estimate_hud_text_width(text: str, *, font_size: int = 11) -> float:
+    """ASCII/全角混在テキストのHUD表示幅(px)を概算する."""
+    return sum((font_size * 0.58 if ord(ch) < 128 else font_size * 1.05) for ch in text)
+
+
+def _truncate_hud_text_to_width(text: str, *, max_width: float, font_size: int = 11) -> str:
+    """推定表示幅が max_width を超える場合に末尾 '...' で切り詰める."""
+    if _estimate_hud_text_width(text, font_size=font_size) <= max_width:
+        return text
+    ellipsis = "..."
+    ell_w = _estimate_hud_text_width(ellipsis, font_size=font_size)
+    avail = max(0.0, max_width - ell_w)
+    cur = 0.0
+    chars: list[str] = []
+    for ch in text:
+        w = font_size * (0.58 if ord(ch) < 128 else 1.05)
+        if cur + w > avail:
+            break
+        cur += w
+        chars.append(ch)
+    return "".join(chars) + ellipsis
+
+
 class DrawCommandKind(str, Enum):
     """描画コマンド種別."""
     LINE = "LINE"
@@ -1084,13 +1107,48 @@ def build_render_commands(
         filled=True,
     ))
     tool_label = get_tool_name(controller.active_tool_name)
+    left_header_text = f"{doc.name} | {trans('Tool')}: {tool_label}"
     commands.append(DrawCommand(
         kind=DrawCommandKind.TEXT,
         color=th.hud_text,
         points=[(layout.header_bar.x + 12.0, layout.header_bar.y + 8.0)],
-        text=f"{doc.name} | {trans('Tool')}: {tool_label}",
+        text=left_header_text,
         font_size=13,
     ))
+
+    arm_status = getattr(controller, "armature_status", "NONE")
+    arm_name = getattr(controller, "armature_name", "")
+    cand_count = int(getattr(controller, "armature_candidate_count", 0))
+    if arm_status == "EXPLICIT" and arm_name:
+        arm_label = f"{trans('Armature')}: {arm_name}"
+        arm_color = th.hud_text_dim
+    elif arm_status == "AUTO" and arm_name:
+        arm_label = f"{trans('Armature')}: {trans('Auto')} ({arm_name})"
+        arm_color = th.hud_text_dim
+    elif arm_status == "AMBIGUOUS":
+        arm_label = f"! {trans('Armature')}: {trans('Select in N-Panel')} ({cand_count})"
+        arm_color = (1.0, 0.72, 0.25, 1.0)
+    elif bones_map:
+        arm_label = f"{trans('Armature')}: ({len(bones_map)})"
+        arm_color = th.hud_text_dim
+    else:
+        arm_label = f"{trans('Armature')}: {trans('None')}"
+        arm_color = th.hud_text_dim
+
+    left_w = _estimate_hud_text_width(left_header_text, font_size=13)
+    min_arm_x = layout.header_bar.x + 12.0 + left_w + 16.0
+    avail_arm_w = layout.header_bar.right - 12.0 - min_arm_x
+    if avail_arm_w >= 56.0:
+        arm_display = _truncate_hud_text_to_width(arm_label, max_width=avail_arm_w, font_size=11)
+        arm_w = _estimate_hud_text_width(arm_display, font_size=11)
+        arm_x = max(min_arm_x, layout.header_bar.right - arm_w - 12.0)
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.TEXT,
+            color=arm_color,
+            points=[(arm_x, layout.header_bar.y + 9.0)],
+            text=arm_display,
+            font_size=11,
+        ))
 
     # 左ツールレール
     commands.append(DrawCommand(
@@ -1233,6 +1291,7 @@ def build_render_commands(
         has_edge_clipboard=bool(clip_dict),
         clipboard_length=clip_dict["length"] if clip_dict else 0.0,
         bones=bones_map,
+        armature_status=arm_status,
         active_tool_name=controller.active_tool_name,
         dart_width=getattr(controller, "dart_width", 0.02),
     )
@@ -1273,16 +1332,58 @@ def build_render_commands(
                             points=[(f_rect.x, f_rect.y), (f_rect.x + f_rect.w * ratio, f_rect.top)],
                             filled=True,
                         ))
-                # Pick Bone モード中の target_bone 行ハイライト枠
-                if controller.picking_bone and "target_bone" in layout.card_fields:
+
+            # Pick Bone モード中の target_bone 行ハイライト枠 / 未解決ボーン警告枠
+            if controller.picking_bone and "target_bone" in layout.card_fields:
+                tb_rect = layout.card_fields["target_bone"]
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.RECT,
+                    color=(0.2, 0.85, 1.0, 1.0),
+                    points=[(tb_rect.x, tb_rect.y), (tb_rect.right, tb_rect.top)],
+                    filled=False,
+                    width=1.5,
+                ))
+            else:
+                has_missing_bone = any(
+                    (pl_i := doc.placements.get(pid)) is not None
+                    and bool(pl_i.target_bone)
+                    and (not bones_map or pl_i.target_bone not in bones_map)
+                    for pid in controller.selection.piece_ids
+                )
+                if has_missing_bone and "target_bone" in layout.card_fields:
                     tb_rect = layout.card_fields["target_bone"]
                     commands.append(DrawCommand(
                         kind=DrawCommandKind.RECT,
-                        color=(0.2, 0.85, 1.0, 1.0),
+                        color=(1.0, 0.55, 0.2, 0.95),
                         points=[(tb_rect.x, tb_rect.y), (tb_rect.right, tb_rect.top)],
                         filled=False,
-                        width=1.5,
+                        width=1.2,
                     ))
+
+            # [List] ボーン一覧検索ボタン描画
+            if "target_bone_list" in layout.card_fields:
+                list_rect = layout.card_fields["target_bone_list"]
+                has_bones = bool(bones_map)
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.RECT,
+                    color=(0.20, 0.30, 0.42, 0.90) if has_bones else (0.18, 0.19, 0.21, 0.65),
+                    points=[(list_rect.x, list_rect.y), (list_rect.right, list_rect.top)],
+                    filled=True,
+                ))
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.RECT,
+                    color=(0.45, 0.65, 0.85, 0.90) if has_bones else (0.35, 0.37, 0.40, 0.65),
+                    points=[(list_rect.x, list_rect.y), (list_rect.right, list_rect.top)],
+                    filled=False,
+                    width=1.0,
+                ))
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.TEXT,
+                    color=th.hud_text if has_bones else th.hud_text_dim,
+                    points=[(list_rect.x + 6.0, list_rect.y + 5.0)],
+                    text=trans("List"),
+                    font_size=10,
+                ))
 
         # 未選択・下絵あり時のスライダー進行バー背景描画
         if (

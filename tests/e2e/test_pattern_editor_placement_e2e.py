@@ -21,6 +21,8 @@ class TestPatternEditorPlacementE2E(unittest.TestCase):
 
     def tearDown(self):
         import taremin_cloth
+        if hasattr(bpy.context.scene, "taremin_pattern_armature"):
+            bpy.context.scene.taremin_pattern_armature = None
         for obj in list(bpy.context.scene.objects):
             bpy.data.objects.remove(obj, do_unlink=True)
         for mesh in list(bpy.data.meshes):
@@ -161,6 +163,128 @@ class TestPatternEditorPlacementE2E(unittest.TestCase):
             canvas.draw_callback_3d(bpy.context)
             # ボーン八面体 + ボーン軸 + オフセット線 + 3D平面TRIS + 外枠線 + 筒迂回ルートがすべて描画されたこと
             self.assertGreaterEqual(mock_batch.draw.call_count, 5)
+
+    def test_multiple_armatures_explicit_selection_and_missing_bone_fallback_e2e(self):
+        """複数アーマチュア時は未指定でAMBIGUOUS、明示指定で切替ビルドされ、Missingボーンはフォールバックすること."""
+        scene = bpy.context.scene
+
+        def _create_armature(name: str, z_base: float):
+            arm_data = bpy.data.armatures.new(f"{name}_Data")
+            arm_obj = bpy.data.objects.new(name, arm_data)
+            scene.collection.objects.link(arm_obj)
+            bpy.context.view_layer.objects.active = arm_obj
+            bpy.ops.object.mode_set(mode='EDIT')
+            bone = arm_data.edit_bones.new("Spine")
+            bone.head = (0.0, 0.0, z_base)
+            bone.tail = (0.0, 0.0, z_base + 1.0)
+            bpy.ops.object.mode_set(mode='OBJECT')
+            return arm_obj
+
+        arm_a = _create_armature("ArmA", 0.0)
+        arm_b = _create_armature("ArmB", 2.0)
+
+        from taremin_cloth.pattern.build import build_garment_mesh_in_place, collect_missing_target_bones
+        from taremin_cloth.pattern.document import Document, Placement
+        from taremin_cloth.utils.view3d import extract_armature_bones_for_canvas, resolve_pattern_armature
+
+        doc = Document.new()
+        p = doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Front")
+        doc.placements[p.id] = Placement(
+            piece_id=p.id,
+            target_bone="Spine",
+            bone_t=0.5,
+            surface_offset=0.05,
+        )
+
+        # 1. 未指定では複数アーマチュアのため AMBIGUOUS となりボーン抽出が空になること
+        scene.taremin_pattern_armature = None
+        res_amb = resolve_pattern_armature(scene)
+        self.assertEqual(res_amb.status, "AMBIGUOUS")
+        self.assertEqual(extract_armature_bones_for_canvas(scene), {})
+        cloth_amb = build_garment_mesh_in_place(doc, scene=scene)
+        self.assertIsNotNone(cloth_amb)
+        mean_z_amb = float(np.mean([v.co.z for v in cloth_amb.data.vertices]))
+        self.assertAlmostEqual(mean_z_amb, 0.0, delta=0.15)
+
+        # 2. ArmA を明示指定してビルドすると Z=0.5 付近へ配置されること
+        scene.taremin_pattern_armature = arm_a
+        res_a = resolve_pattern_armature(scene)
+        self.assertEqual(res_a.status, "EXPLICIT")
+        self.assertEqual(res_a.armature_name, "ArmA")
+        cloth_a = build_garment_mesh_in_place(doc, scene=scene)
+        mean_z_a = float(np.mean([v.co.z for v in cloth_a.data.vertices]))
+        self.assertAlmostEqual(mean_z_a, 0.5, delta=0.25)
+
+        # 3. ArmB へ切り替えてビルドすると Z=2.5 付近へ移動すること
+        scene.taremin_pattern_armature = arm_b
+        res_b = resolve_pattern_armature(scene)
+        self.assertEqual(res_b.status, "EXPLICIT")
+        self.assertEqual(res_b.armature_name, "ArmB")
+        cloth_b = build_garment_mesh_in_place(doc, scene=scene)
+        mean_z_b = float(np.mean([v.co.z for v in cloth_b.data.vertices]))
+        self.assertAlmostEqual(mean_z_b, 2.5, delta=0.25)
+
+        # 4. 存在しないボーン指定でもビルドは成功し、未解決ボーンが検出されること
+        doc.placements[p.id].target_bone = "NonExistentBone"
+        bones_b = extract_armature_bones_for_canvas(scene)
+        missing = collect_missing_target_bones(doc, bones_b)
+        self.assertEqual(missing, [("Front", "NonExistentBone")])
+        cloth_missing = build_garment_mesh_in_place(doc, scene=scene)
+        self.assertIsNotNone(cloth_missing)
+        mean_z_missing = float(np.mean([v.co.z for v in cloth_missing.data.vertices]))
+        self.assertAlmostEqual(mean_z_missing, 0.0, delta=0.15)
+
+    def test_pattern_select_bone_operator_registered_and_executes_e2e(self):
+        """Blender上で pattern_select_bone オペレーターが正式登録され、割当・解除が動作すること."""
+        scene = bpy.context.scene
+        arm_data = bpy.data.armatures.new("SelectBoneArmData")
+        arm_obj = bpy.data.objects.new("SelectBoneArm", arm_data)
+        scene.collection.objects.link(arm_obj)
+        bpy.context.view_layer.objects.active = arm_obj
+        bpy.ops.object.mode_set(mode='EDIT')
+        bone = arm_data.edit_bones.new("Spine")
+        bone.head = (0.0, 0.0, 0.0)
+        bone.tail = (0.0, 0.0, 1.0)
+        bpy.ops.object.mode_set(mode='OBJECT')
+
+        self.assertTrue(hasattr(bpy.ops.taremin_cloth, "pattern_select_bone"))
+
+        from taremin_cloth.ops import pattern as pattern_ops
+        from taremin_cloth.pattern.document import Document
+        from taremin_cloth.pattern.editor import EditorController
+        from taremin_cloth.utils.view3d import extract_armature_bones_for_canvas, resolve_pattern_armature
+
+        doc = Document.new()
+        p = doc.add_rectangle_piece((0.0, 0.0), (0.2, 0.2), name="Front")
+        ctrl = EditorController(doc=doc)
+        ctrl.selection.select_piece(p.id)
+        arm_res = resolve_pattern_armature(scene)
+        bones = extract_armature_bones_for_canvas(scene, armature_obj=arm_res.armature)
+        ctrl.set_armature_state(
+            bones=bones,
+            status=arm_res.status,
+            armature_name=arm_res.armature_name,
+            candidate_count=len(arm_res.candidate_names),
+        )
+
+        prev_op = pattern_ops._active_pattern_editor_op
+        prev_canvas = pattern_ops._active_pattern_editor_canvas
+        try:
+            pattern_ops.set_active_pattern_editor_op(
+                type("_FakeOp", (), {"_session_closed": False, "controller": ctrl, "canvas": None})()
+            )
+            self.assertTrue(bpy.ops.taremin_cloth.pattern_select_bone.poll())
+
+            res_set = bpy.ops.taremin_cloth.pattern_select_bone(bone_name="Spine")
+            self.assertEqual(res_set, {'FINISHED'})
+            self.assertEqual(ctrl.doc.placements[p.id].target_bone, "Spine")
+
+            res_clear = bpy.ops.taremin_cloth.pattern_select_bone(bone_name=pattern_ops._BONE_SEARCH_CLEAR_ID)
+            self.assertEqual(res_clear, {'FINISHED'})
+            self.assertEqual(ctrl.doc.placements[p.id].target_bone, "")
+        finally:
+            pattern_ops._active_pattern_editor_op = prev_op
+            pattern_ops._active_pattern_editor_canvas = prev_canvas
 
 
 if __name__ == "__main__":
