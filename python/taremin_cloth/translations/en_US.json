@@ -1237,5 +1237,20 @@
   "[LMB] Select Bone  |  [RMB/Esc] Cancel": "[LMB] Select Bone  |  [RMB/Esc] Cancel",
   "edges": "edges",
   "pieces": "pieces",
-  "selected": "selected"
+  "selected": "selected",
+  "3D": "3D",
+  "Link FB": "Link FB",
+  "Link LR": "Link LR",
+  "Linked": "Linked",
+  "Linked 3D placement only (Topology mismatch)": "Linked 3D placement only (Topology mismatch)",
+  "Linked symmetry (Shape + 3D + Seam)": "Linked symmetry (Shape + 3D + Seam)",
+  "Piece is already symmetry-linked": "Piece is already symmetry-linked",
+  "Shape": "Shape",
+  "Sym": "Sym",
+  "Sym Dup FB": "Sym Dup FB",
+  "Sym Dup LR": "Sym Dup LR",
+  "Symmetry unlinked": "Symmetry unlinked",
+  "Unlink": "Unlink",
+  "Unlinked symmetry before cut": "Unlinked symmetry before cut",
+  "Cannot enable sync: piece topologies do not match": "Cannot enable sync: piece topologies do not match"
 }

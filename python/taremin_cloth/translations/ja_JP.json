@@ -1237,5 +1237,20 @@
   "[LMB] Select Bone  |  [RMB/Esc] Cancel": "[左クリック] ボーンを決定  |  [右クリック/Esc] 取消",
   "edges": "辺",
   "pieces": "ピース",
-  "selected": "個選択"
+  "selected": "個選択",
+  "3D": "3D",
+  "Link FB": "前後リンク",
+  "Link LR": "左右リンク",
+  "Linked": "リンク済",
+  "Linked 3D placement only (Topology mismatch)": "3D配置のみリンクしました（形状トポロジ不一致）",
+  "Linked symmetry (Shape + 3D + Seam)": "対称リンクを設定しました（形状 + 3D + 縫合）",
+  "Piece is already symmetry-linked": "このピースは既に対称リンク済みです",
+  "Shape": "形状",
+  "Sym": "対称",
+  "Sym Dup FB": "前後複製",
+  "Sym Dup LR": "左右複製",
+  "Symmetry unlinked": "対称リンクを解除しました",
+  "Unlink": "解除",
+  "Unlinked symmetry before cut": "裁断前に対称リンクを解除しました",
+  "Cannot enable sync: piece topologies do not match": "同期を有効化できません: ピースの形状トポロジが一致しません"
 }

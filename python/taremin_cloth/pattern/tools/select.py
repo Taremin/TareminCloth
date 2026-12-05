@@ -341,6 +341,13 @@ class SelectTool(BaseTool):
                             node.out_handle = h_vec
                             if node.kind == NodeKind.SMOOTH:
                                 node.in_handle = (-h_vec[0], -h_vec[1])
+                        controller._sync_linked_pieces(
+                            [target.piece_id],
+                            sync_geometry=True,
+                            sync_placement=False,
+                            sync_props=False,
+                            sync_bands=False,
+                        )
             return True
 
         if target.kind == HitTargetKind.NOTCH and target.notch_id:
@@ -370,6 +377,13 @@ class SelectTool(BaseTool):
                                 clipboard_length=clip_len,
                             )
                             controller.doc.move_notch(target.notch_id, snap_res.t)
+                            controller._sync_linked_pieces(
+                                [notch.piece_id],
+                                sync_geometry=True,
+                                sync_placement=False,
+                                sync_props=False,
+                                sync_bands=False,
+                            )
                             controller.notch_preview = NotchPreviewState.from_snap_result(
                                 snap_res,
                                 mode="MOVE",
@@ -409,6 +423,16 @@ class SelectTool(BaseTool):
                 snap_reference_world=self._snap_ref_world,
                 clamp_ortho=bool(event.shift),
             )
+            if self._drag_snapshot.node_snapshots and not self._drag_snapshot.piece_only_mode:
+                node_pids = list(dict.fromkeys(ns.piece_id for ns in self._drag_snapshot.node_snapshots.values()))
+                controller._sync_linked_pieces(
+                    node_pids,
+                    sync_geometry=True,
+                    sync_placement=False,
+                    sync_props=False,
+                    sync_bands=False,
+                    skip_if_both_in_set=True,
+                )
             return True
 
         return False
@@ -524,6 +548,7 @@ class SelectTool(BaseTool):
 
             before_doc = controller.doc.clone()
             modified = False
+            affected_pids: list[str] = []
 
             for piece in controller.doc.pieces.values():
                 for path in piece.paths.values():
@@ -542,18 +567,29 @@ class SelectTool(BaseTool):
                                 node.in_handle = (-dx, -dy)
                                 node.out_handle = (dx, dy)
                                 modified = True
+                                affected_pids.append(piece.id)
                             elif node.kind == NodeKind.SMOOTH:
                                 node.kind = NodeKind.AUTO
                                 node.in_handle = None
                                 node.out_handle = None
                                 modified = True
+                                affected_pids.append(piece.id)
                             elif node.kind == NodeKind.AUTO:
                                 node.kind = NodeKind.CORNER
                                 node.in_handle = None
                                 node.out_handle = None
                                 modified = True
+                                affected_pids.append(piece.id)
 
             if modified:
+                controller._sync_linked_pieces(
+                    affected_pids,
+                    sync_geometry=True,
+                    sync_placement=False,
+                    sync_props=False,
+                    sync_bands=False,
+                    skip_if_both_in_set=True,
+                )
                 controller.history.record_change(
                     description="Cycle Node Kind",
                     before_doc=before_doc,

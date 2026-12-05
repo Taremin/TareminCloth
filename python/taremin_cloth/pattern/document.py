@@ -7,9 +7,12 @@ import json
 import math
 from dataclasses import dataclass, field, asdict
 from enum import Enum
-from typing import Any, Optional, Sequence
+from typing import TYPE_CHECKING, Any, Optional, Sequence
 
 from .ids import new_id
+
+if TYPE_CHECKING:
+    from .symmetry import PieceLink
 from .geometry import (
     ArcLengthTable,
     Vec2,
@@ -429,9 +432,17 @@ class Placement:
     pattern_up_angle_deg: float = 0.0
     bone_tilt_deg: float = 0.0
 
-    def copy_for_piece(self, piece_id: str, *, mirror_horizontal: bool = False) -> Placement:
-        """配置パラメータを指定ピース向けに複製する（必要に応じ左右反転も適用）."""
-        if not mirror_horizontal:
+    def copy_for_piece(
+        self,
+        piece_id: str,
+        *,
+        mirror_horizontal: bool = False,
+        mirror_front_back: bool = False,
+    ) -> Placement:
+        """配置パラメータを指定ピース向けに複製する（必要に応じ左右反転・前後対向も適用）."""
+        if mirror_horizontal and mirror_front_back:
+            raise ValueError("mirror_horizontal and mirror_front_back cannot both be True")
+        if not mirror_horizontal and not mirror_front_back:
             return Placement(
                 piece_id=piece_id,
                 offset_3d=self.offset_3d,
@@ -442,6 +453,50 @@ class Placement:
                 bone_angle_deg=self.bone_angle_deg,
                 surface_offset=self.surface_offset,
                 pattern_up_angle_deg=self.pattern_up_angle_deg,
+                bone_tilt_deg=self.bone_tilt_deg,
+            )
+
+        if mirror_front_back:
+            new_preset = self.preset
+            if new_preset == "CHEST_FRONT":
+                new_preset = "BACK"
+            elif new_preset == "BACK":
+                new_preset = "CHEST_FRONT"
+
+            rx0, ry0, rz0 = (float(self.euler_3d[0]), float(self.euler_3d[1]), float(self.euler_3d[2]))
+            cx, sx = math.cos(rx0), math.sin(rx0)
+            cy, sy = math.cos(ry0), math.sin(ry0)
+            cz, sz = math.cos(rz0), math.sin(rz0)
+            # R = Rz * Ry * Rx に対して Y反転面での右手系対向変換 R' = diag(1,-1,1) * R * diag(-1,1,1)
+            r00 = -(cz * cy)
+            r01 = cz * sy * sx - sz * cx
+            r02 = cz * sy * cx + sz * sx
+            r10 = sz * cy
+            r11 = -(sz * sy * sx + cz * cx)
+            r12 = -(sz * sy * cx - cz * sx)
+            r20 = sy
+            r21 = cy * sx
+            r22 = cy * cx
+            sy_out = math.hypot(r00, r10)
+            if sy_out >= 1e-6:
+                rx_new = math.atan2(r21, r22)
+                ry_new = math.atan2(-r20, sy_out)
+                rz_new = math.atan2(r10, r00)
+            else:
+                rx_new = math.atan2(-r12, r11)
+                ry_new = math.atan2(-r20, sy_out)
+                rz_new = 0.0
+
+            return Placement(
+                piece_id=piece_id,
+                offset_3d=(self.offset_3d[0], -self.offset_3d[1], self.offset_3d[2]),
+                euler_3d=(float(rx_new), float(ry_new), float(rz_new)),
+                preset=new_preset,
+                target_bone=self.target_bone,
+                bone_t=self.bone_t,
+                bone_angle_deg=normalize_angle_deg(180.0 - self.bone_angle_deg),
+                surface_offset=self.surface_offset,
+                pattern_up_angle_deg=normalize_angle_deg(-self.pattern_up_angle_deg),
                 bone_tilt_deg=self.bone_tilt_deg,
             )
 
@@ -745,6 +800,7 @@ class Document:
     anchors: dict[str, Anchor] = field(default_factory=dict)
     placements: dict[str, Placement] = field(default_factory=dict)
     elastic_bands: dict[str, ElasticBand] = field(default_factory=dict)
+    symmetry_links: dict[str, PieceLink] = field(default_factory=dict)
     reference_image: Optional[ReferenceImage] = None
 
     @classmethod
@@ -772,6 +828,15 @@ class Document:
         if fallback_to_sym:
             return self._unique_piece_name(f"{name}_Sym")
         return name
+
+    def _opposite_fb_name(self, name: str) -> str:
+        """前後対向名（_Front -> _Back 等）を導出する."""
+        for suf_f, suf_b in [("_Front", "_Back"), (".Front", ".Back"), ("-Front", "-Back"), ("Front", "Back")]:
+            if name.endswith(suf_f):
+                return self._unique_piece_name(name[:-len(suf_f)] + suf_b)
+            if name.endswith(suf_b):
+                return self._unique_piece_name(name[:-len(suf_b)] + suf_f)
+        return self._unique_piece_name(f"{name}_Back")
 
     def _unique_elastic_band_name(self, base_name: str) -> str:
         """既存伸縮バンドと重複しない一意な名前を生成する."""
@@ -2575,6 +2640,7 @@ class Document:
         edge_range: EdgeRange,
         *,
         create_seam: bool = True,
+        link: bool = False,
     ) -> Optional[Piece]:
         """指定された外周辺を軸に対称な別ピースを生成し、外側へ5cm離して配置する（create_seam=Trueで自動縫合）."""
         piece = self.pieces.get(edge_range.piece_id)
@@ -2625,6 +2691,9 @@ class Document:
 
         path_map: dict[str, str] = {}
         node_map: dict[str, str] = {}
+        notch_map: dict[str, str] = {}
+        local_seam_map: dict[str, str] = {}
+        local_band_map: dict[str, str] = {}
         new_paths: dict[str, Path] = {}
         for p in piece.paths.values():
             new_path_id = new_id()
@@ -2649,6 +2718,7 @@ class Document:
                         mapped_start = node_map.get(next_id_map.get(notch.segment_start_id, ""))
                         if mapped_start:
                             new_nid = new_id()
+                            notch_map[notch.id] = new_nid
                             self.notches[new_nid] = Notch(
                                 id=new_nid,
                                 piece_id=new_pid,
@@ -2671,6 +2741,22 @@ class Document:
                         out_handle=reflect_vec(orig_n.out_handle),
                     ))
                 new_paths[new_path_id] = Path(id=new_path_id, role=p.role, nodes=new_nodes, closed=False)
+                for notch in list(self.notches.values()):
+                    if notch.piece_id == piece.id and notch.path_id == p.id:
+                        mapped_start = node_map.get(notch.segment_start_id)
+                        if mapped_start:
+                            new_nid = new_id()
+                            notch_map[notch.id] = new_nid
+                            self.notches[new_nid] = Notch(
+                                id=new_nid,
+                                piece_id=new_pid,
+                                path_id=new_path_id,
+                                segment_start_id=mapped_start,
+                                t=float(notch.t),
+                                kind=notch.kind,
+                                depth=notch.depth,
+                                width=notch.width,
+                            )
 
         from .placement import flip_bone_name_left_right
         for a in list(self.anchors.values()):
@@ -2709,93 +2795,20 @@ class Document:
         )
         self.pieces[new_pid] = new_piece
 
-        # ピース内自己完結 Seam（ダーツ等）の鏡像複製
-        for seam in list(self.seams.values()):
-            if all(er.piece_id == piece.id for er in seam.iter_unique_edge_ranges()):
-                def map_mirror_er(er: EdgeRange) -> EdgeRange:
-                    orig_p = piece.paths.get(er.path_id)
-                    new_path_id = path_map.get(er.path_id, er.path_id)
-                    if orig_p and orig_p.closed:
-                        return EdgeRange(
-                            piece_id=new_pid,
-                            path_id=new_path_id,
-                            start_node_id=node_map.get(er.end_node_id, er.end_node_id),
-                            end_node_id=node_map.get(er.start_node_id, er.start_node_id),
-                            t0=1.0 - er.t1,
-                            t1=1.0 - er.t0,
-                        )
-                    return EdgeRange(
-                        piece_id=new_pid,
-                        path_id=new_path_id,
-                        start_node_id=node_map.get(er.start_node_id, er.start_node_id),
-                        end_node_id=node_map.get(er.end_node_id, er.end_node_id),
-                        t0=er.t0,
-                        t1=er.t1,
-                    )
-
-                new_sid = new_id()
-                new_chain_a = [map_mirror_er(er) for er in seam.chain_a] if seam.chain_a else []
-                new_chain_b = [map_mirror_er(er) for er in seam.chain_b] if seam.chain_b else []
-                if len(new_chain_a) > 1:
-                    orig_pa = piece.paths.get(seam.a.path_id)
-                    if orig_pa and orig_pa.closed:
-                        new_chain_a.reverse()
-                if len(new_chain_b) > 1:
-                    orig_pb = piece.paths.get(seam.b.path_id)
-                    if orig_pb and orig_pb.closed:
-                        new_chain_b.reverse()
-                new_a = new_chain_a[0] if new_chain_a else map_mirror_er(seam.a)
-                new_b = new_chain_b[0] if new_chain_b else map_mirror_er(seam.b)
-                self.seams[new_sid] = Seam(
-                    id=new_sid,
-                    a=new_a,
-                    b=new_b,
-                    chain_a=new_chain_a,
-                    chain_b=new_chain_b,
-                    reverse=seam.reverse,
-                    mode=seam.mode,
-                    shrink=seam.shrink,
-                    routing=seam.routing,
-                    waypoints=[Waypoint(id=new_id(), position_3d=wp.position_3d) for wp in seam.waypoints],
-                )
-
-        # ピース内自己完結 ElasticBand の鏡像複製
-        for eb in list(self.elastic_bands.values()):
-            if eb.edge_ranges and all(er.piece_id == piece.id for er in eb.edge_ranges):
-                new_eb_ranges: list[EdgeRange] = []
-                for er in eb.edge_ranges:
-                    orig_p = piece.paths.get(er.path_id)
-                    new_path_id = path_map.get(er.path_id, er.path_id)
-                    if orig_p and orig_p.closed:
-                        new_eb_ranges.append(EdgeRange(
-                            piece_id=new_pid,
-                            path_id=new_path_id,
-                            start_node_id=node_map.get(er.end_node_id, er.end_node_id),
-                            end_node_id=node_map.get(er.start_node_id, er.start_node_id),
-                            t0=1.0 - float(er.t1),
-                            t1=1.0 - float(er.t0),
-                        ))
-                    else:
-                        new_eb_ranges.append(EdgeRange(
-                            piece_id=new_pid,
-                            path_id=new_path_id,
-                            start_node_id=node_map.get(er.start_node_id, er.start_node_id),
-                            end_node_id=node_map.get(er.end_node_id, er.end_node_id),
-                            t0=float(er.t0),
-                            t1=float(er.t1),
-                        ))
-                new_bid = new_id()
-                self.elastic_bands[new_bid] = ElasticBand(
-                    id=new_bid,
-                    name=self._unique_elastic_band_name(eb.name),
-                    edge_ranges=new_eb_ranges,
-                    scale=eb.scale,
-                    stiffness_multiplier=eb.stiffness_multiplier,
-                    shrink_rate=eb.shrink_rate,
-                    wait_sewing_closure=eb.wait_sewing_closure,
-                    enabled=eb.enabled,
-                    color=tuple(eb.color),
-                )
+        from .symmetry import (
+            SymmetryMode,
+            _build_local_self_contained_maps,
+            register_link_from_mirror_duplicate,
+            sync_seam_created,
+        )
+        local_seam_map, local_band_map = _build_local_self_contained_maps(
+            self,
+            source_piece_id=piece.id,
+            target_piece_id=new_pid,
+            mode=SymmetryMode.MIRROR_LR,
+            path_map=path_map,
+            node_map=node_map,
+        )
 
         if piece.id in self.placements:
             self.placements[new_pid] = self.placements[piece.id].copy_for_piece(
@@ -2816,6 +2829,28 @@ class Document:
                 mode=SeamMode.SEGMENT,
                 shrink=1.0,
             )
+
+        if link:
+            lk = register_link_from_mirror_duplicate(
+                self,
+                source_piece_id=piece.id,
+                target_piece_id=new_pid,
+                mode=SymmetryMode.MIRROR_LR,
+                mirror_origin_a=(float(p0[0]), float(p0[1])),
+                mirror_origin_b=(float(p0[0]), float(p0[1])),
+                mirror_normal=(float(nx), float(ny)),
+                path_map=path_map,
+                node_map=node_map,
+                notch_map=notch_map,
+                seam_map=local_seam_map,
+                band_map=local_band_map,
+            )
+            if lk is not None:
+                for sid in list(self.seams.keys()):
+                    if sid not in local_seam_map:
+                        seam_obj = self.seams.get(sid)
+                        if seam_obj and any(er.piece_id == piece.id for er in seam_obj.iter_unique_edge_ranges()):
+                            sync_seam_created(self, sid)
 
         return new_piece
 
@@ -3437,6 +3472,17 @@ class Document:
                 visible=raw_ref.get("visible", True),
                 aspect_ratio=raw_ref.get("aspect_ratio", 1.0),
             )
+
+        # symmetry_links
+        raw_links = data.get("symmetry_links", {})
+        if isinstance(raw_links, dict) and raw_links:
+            from .symmetry import PieceLink, prune_broken_links
+            for lid, ldata in raw_links.items():
+                if isinstance(ldata, dict):
+                    lk = PieceLink.from_dict(ldata)
+                    lk.id = str(lid)
+                    doc.symmetry_links[lk.id] = lk
+            prune_broken_links(doc)
 
         return doc
 

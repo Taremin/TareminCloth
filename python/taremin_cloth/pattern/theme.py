@@ -21,8 +21,10 @@ class ThemeColors:
     # ピース
     piece_fill: ColorRGBA = (0.25, 0.27, 0.32, 0.45)
     piece_fill_selected: ColorRGBA = (0.32, 0.38, 0.48, 0.6)
+    piece_fill_linked: ColorRGBA = (0.30, 0.25, 0.42, 0.50)
     piece_outline: ColorRGBA = (0.85, 0.88, 0.92, 1.0)
     piece_outline_selected: ColorRGBA = (0.35, 0.70, 1.0, 1.0)
+    piece_outline_linked: ColorRGBA = (0.68, 0.50, 1.0, 0.95)
     edge_selected: ColorRGBA = (1.0, 0.70, 0.20, 1.0)
 
     # ノード

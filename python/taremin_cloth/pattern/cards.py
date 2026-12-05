@@ -11,6 +11,7 @@ from .document import Document, NodeKind, PathRole, Piece, SeamRouting
 from .geometry import compute_auto_handles
 from .placement import is_seam_likely_twisted_3d
 from .session import SelectionState
+from .symmetry import SymmetryMode, resolve_selection_symmetry_ui_state
 from .transform_ops import summarize_multi_node_info
 from .units import format_cm
 from ..i18n import trans
@@ -281,6 +282,19 @@ def format_selection_card_lines(
             lines.append(f"{trans('Pattern Up (T)')}: {int(round(up_angle_val))}°")
             tilt_val = getattr(pl, "bone_tilt_deg", 0.0) if pl else 0.0
             lines.append(f"{trans('Bone Tilt')}: {int(round(tilt_val))}°")
+            ui_state, lk = resolve_selection_symmetry_ui_state(doc, [pid])
+            if ui_state == "LINKED" and lk is not None:
+                mode_tag = "LR" if lk.mode == SymmetryMode.MIRROR_LR else "FB"
+                partner_id = lk.other_piece_id(pid)
+                partner = doc.pieces.get(partner_id) if partner_id else None
+                p_name = partner.name if partner else ""
+                if len(p_name) > 9:
+                    p_name = p_name[:7] + ".."
+                lines.append(f"{trans('Sym')}({mode_tag}): {p_name}")
+                lines.append("")  # 行11: 同期トグルボタン枠用スペース
+            else:
+                lines.append("")  # 行10: Sym Dup ボタン枠用スペース
+                lines.append("")  # 行11: 空スペーサー
             if not (pl and pl.target_bone):
                 ox, oy, oz = pl.offset_3d if pl else (0.0, 0.0, 0.0)
                 rx, ry, rz = pl.euler_3d if pl else (0.0, 0.0, 0.0)
@@ -328,6 +342,17 @@ def format_selection_card_lines(
             lines.append(f"{trans('Bone Offset')}: {offset_str}")
             lines.append(f"{trans('Pattern Up (T)')}: {up_str}")
             lines.append(f"{trans('Bone Tilt')}: {tilt_str}")
+            ui_state, lk_pair = resolve_selection_symmetry_ui_state(
+                doc,
+                [p.id for p in selected_pieces],
+            )
+            if ui_state == "LINKED" and lk_pair is not None:
+                mode_tag = "LR" if lk_pair.mode == SymmetryMode.MIRROR_LR else "FB"
+                lines.append(f"{trans('Sym')}({mode_tag}): {trans('Linked')}")
+                lines.append("")  # 行11: 同期トグルボタン枠用スペース
+            else:
+                lines.append("")  # 行10: Link ボタン枠用 / 空スペース
+                lines.append("")  # 行11: 空スペーサー
             all_nonbone = all(not (pl and pl.target_bone) for pl in pls)
             if all_nonbone:
                 ox_str = fmt_uniform([pl.offset_3d[0] if pl else 0.0 for pl in pls], format_cm)

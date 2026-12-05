@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Optional
 from ..document import _NOTCH_MIN_GAP_M, Document, NotchSnapResult
 from ..selection import HitResult, HitTargetKind, hit_test
 from ..session import EdgePointPreviewState
+from ..symmetry import sync_piece_from_source
 from ..units import format_cm
 from ...i18n import trans
 from .base import BaseTool
@@ -118,6 +119,15 @@ def execute_split_edge(
     )
     if new_node is None:
         return False
+
+    sync_piece_from_source(
+        controller.doc,
+        hit.piece_id,
+        sync_geometry=True,
+        sync_placement=False,
+        sync_props=False,
+        sync_bands=True,
+    )
 
     if clear_selection:
         controller.selection.clear()

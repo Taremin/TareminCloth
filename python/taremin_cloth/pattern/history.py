@@ -116,6 +116,8 @@ class HistoryManager:
         dst.notches = src.notches
         dst.anchors = src.anchors
         dst.placements = src.placements
+        dst.elastic_bands = src.elastic_bands
+        dst.symmetry_links = src.symmetry_links
         dst.reference_image = src.reference_image
 
     @property

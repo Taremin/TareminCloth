@@ -108,7 +108,7 @@ def compute_hud_layout(
 
     # 4. 情報カード (画面右上・Nパネルオフセット考慮)
     card_w = 250.0
-    card_h = 448.0
+    card_h = min(484.0, max(360.0, header.y - footer.top - 16.0))
     info_card = Rect2D(x=sw - margin - ro - card_w, y=header.y - 8.0 - card_h, w=card_w, h=card_h)
 
     # 情報カード内のクリック入力可能フィールド（テキスト描画のベースライン位置に厳密同期）
@@ -187,43 +187,43 @@ def compute_hud_layout(
         ),
         "placement_preset": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 200.0) - 5.0,
+            y=(info_card.top - 236.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "offset_3d_x": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 218.0) - 5.0,
+            y=(info_card.top - 254.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "offset_3d_y": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 236.0) - 5.0,
+            y=(info_card.top - 272.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "offset_3d_z": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 254.0) - 5.0,
+            y=(info_card.top - 290.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "euler_3d_x": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 272.0) - 5.0,
+            y=(info_card.top - 308.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "euler_3d_y": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 290.0) - 5.0,
+            y=(info_card.top - 326.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
         "euler_3d_z": Rect2D(
             x=info_card.x + 6.0,
-            y=(info_card.top - 308.0) - 5.0,
+            y=(info_card.top - 344.0) - 5.0,
             w=card_w - 12.0,
             h=field_h,
         ),
@@ -313,6 +313,38 @@ def compute_hud_layout(
             x=bx,
             y=(info_card.top - 74.0) - 5.0,
             w=nk_btn_w,
+            h=field_h,
+        )
+
+    # ピース対称リンクカード用フィールド (行10: top-200, 行11: top-218)
+    sym_action_gap = 4.0
+    sym_action_w = (card_w - 16.0 - sym_action_gap) * 0.5
+    card_fields["piece_sym_action_left"] = Rect2D(
+        x=info_card.x + 8.0,
+        y=(info_card.top - 200.0) - 5.0,
+        w=sym_action_w,
+        h=field_h,
+    )
+    card_fields["piece_sym_action_right"] = Rect2D(
+        x=info_card.x + 8.0 + sym_action_w + sym_action_gap,
+        y=(info_card.top - 200.0) - 5.0,
+        w=sym_action_w,
+        h=field_h,
+    )
+    card_fields["piece_sym_unlink"] = Rect2D(
+        x=info_card.right - 68.0,
+        y=(info_card.top - 200.0) - 5.0,
+        w=60.0,
+        h=field_h,
+    )
+    sym_toggle_gap = 4.0
+    sym_toggle_w = (card_w - 16.0 - sym_toggle_gap * 2.0) / 3.0
+    for idx, flag_key in enumerate(("shape", "placement", "seams")):
+        bx = info_card.x + 8.0 + idx * (sym_toggle_w + sym_toggle_gap)
+        card_fields[f"piece_sym_sync_{flag_key}"] = Rect2D(
+            x=bx,
+            y=(info_card.top - 218.0) - 5.0,
+            w=sym_toggle_w,
             h=field_h,
         )
 

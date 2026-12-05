@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field
-from typing import Any, Optional
+from typing import Any, Iterable, Optional
 
 from .document import (
     Document,
@@ -25,6 +25,20 @@ from .geometry import compute_auto_handles
 from .history import HistoryManager
 from .ids import new_id
 from .session import EdgePointPreviewState, NotchPreviewState, SelectionState, SnapSettings, ViewTransform2D
+from .symmetry import (
+    SymmetryMode,
+    create_linked_mirror_piece,
+    find_link_for_piece,
+    link_existing_pieces,
+    prune_broken_links,
+    resolve_selection_symmetry_ui_state,
+    sync_piece_from_source,
+    sync_seam_created,
+    sync_seam_deleted,
+    sync_seam_updated,
+    try_enable_link_topology_sync,
+    unlink_piece,
+)
 from .tools.base import BaseTool
 from .transform_ops import (
     TransformModalSession,
@@ -493,7 +507,7 @@ class EditorController:
         found = self._find_single_selected_node()
         if not found:
             return False
-        _, path, idx, nd = found
+        piece, path, idx, nd = found
         if nd.kind == target_kind:
             return False
         before_doc = self.doc.clone()
@@ -530,6 +544,13 @@ class EditorController:
                     in_h, out_h = compute_auto_handles(prev_pos, nd.position, next_pos)
                     nd.in_handle = in_h
                     nd.out_handle = out_h
+        self._sync_linked_pieces(
+            [piece.id],
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+        )
         self._record_doc_change(description="Set Node Kind", before_doc=before_doc)
         self.is_dirty = True
         return True
@@ -539,7 +560,7 @@ class EditorController:
         found = self._find_single_selected_node()
         if not found:
             return False
-        _, _, _, nd = found
+        piece, _, _, nd = found
         if nd.in_handle is None and nd.out_handle is None and nd.kind == NodeKind.CORNER:
             return False
         before_doc = self.doc.clone()
@@ -547,6 +568,13 @@ class EditorController:
             nd.kind = NodeKind.CORNER
         nd.in_handle = None
         nd.out_handle = None
+        self._sync_linked_pieces(
+            [piece.id],
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+        )
         self._record_doc_change(description="Reset Node Handles", before_doc=before_doc)
         self.is_dirty = True
         return True
@@ -675,12 +703,19 @@ class EditorController:
             if event.is_press:
                 if event.button == "LEFT":
                     if self.hovered_bone and self.selection.piece_ids:
-                        valid_pids = [pid for pid in self.selection.piece_ids if pid in self.doc.pieces]
+                        valid_pids = self._ordered_selected_piece_ids()
                         if valid_pids:
                             before_doc = self.doc.clone()
                             for pid in valid_pids:
                                 pl = self._get_or_create_placement(pid)
                                 pl.target_bone = self.hovered_bone
+                            self._sync_linked_pieces(
+                                valid_pids,
+                                sync_geometry=False,
+                                sync_placement=True,
+                                sync_props=False,
+                                sync_bands=False,
+                            )
                             self.history.record_change(
                                 description=f"Pick Target Bone ({self.hovered_bone})",
                                 before_doc=before_doc,
@@ -714,6 +749,13 @@ class EditorController:
                                 pl = self.doc.placements.get(pid)
                                 if pl and pl.target_bone:
                                     pl.target_bone = ""
+                            self._sync_linked_pieces(
+                                self._ordered_selected_piece_ids(),
+                                sync_geometry=False,
+                                sync_placement=True,
+                                sync_props=False,
+                                sync_bands=False,
+                            )
                             self.history.record_change(
                                 description="Clear Target Bone",
                                 before_doc=before_doc,
@@ -798,6 +840,13 @@ class EditorController:
                                 rot = list(pl.euler_3d)
                                 rot[axis_idx] = math.radians(new_deg)
                                 pl.euler_3d = (rot[0], rot[1], rot[2])
+                        self._sync_linked_pieces(
+                            self._ordered_selected_piece_ids(),
+                            sync_geometry=False,
+                            sync_placement=True,
+                            sync_props=False,
+                            sync_bands=False,
+                        )
                         self.is_dirty = True
                 return True
             elif event.is_release and event.button == "LEFT":
@@ -892,6 +941,13 @@ class EditorController:
                         if pid in self.doc.pieces:
                             pl = self._get_or_create_placement(pid)
                             pl.bone_angle_deg = theta_deg
+                    self._sync_linked_pieces(
+                        self._ordered_selected_piece_ids(),
+                        sync_geometry=False,
+                        sync_placement=True,
+                        sync_props=False,
+                        sync_bands=False,
+                    )
                     self.is_dirty = True
                 return True
             elif event.is_release and event.button == "LEFT":
@@ -952,6 +1008,13 @@ class EditorController:
                     if pid in self.doc.pieces:
                         pl = self._get_or_create_placement(pid)
                         pl.bone_angle_deg = theta_deg
+                self._sync_linked_pieces(
+                    self._ordered_selected_piece_ids(),
+                    sync_geometry=False,
+                    sync_placement=True,
+                    sync_props=False,
+                    sync_bands=False,
+                )
                 self.is_dirty = True
                 return True
 
@@ -993,6 +1056,34 @@ class EditorController:
                             self.editing_buffer = p.name
                             self.is_dirty = True
                             return True
+
+                    # 対称リンクセクションボタン判定
+                    sel_pids = self._ordered_selected_piece_ids()
+                    ui_state, active_lk = resolve_selection_symmetry_ui_state(self.doc, sel_pids)
+                    if ui_state in ("CAN_DUP", "CAN_LINK"):
+                        r_left = layout.card_fields.get("piece_sym_action_left")
+                        if r_left and r_left.contains(px, py):
+                            if ui_state == "CAN_DUP":
+                                return self.create_symmetric_linked_piece(mode=SymmetryMode.MIRROR_LR)
+                            return self.link_selected_pieces(mode=SymmetryMode.MIRROR_LR)
+                        r_right = layout.card_fields.get("piece_sym_action_right")
+                        if r_right and r_right.contains(px, py):
+                            if ui_state == "CAN_DUP":
+                                return self.create_symmetric_linked_piece(mode=SymmetryMode.OPPOSITE_FB)
+                            return self.link_selected_pieces(mode=SymmetryMode.OPPOSITE_FB)
+                    elif ui_state == "LINKED" and active_lk is not None:
+                        r_unlink = layout.card_fields.get("piece_sym_unlink")
+                        if r_unlink and r_unlink.contains(px, py):
+                            return self.unlink_selected_pieces()
+                        for suffix, flag_attr in (
+                            ("shape", "sync_shape"),
+                            ("placement", "sync_placement"),
+                            ("seams", "sync_seams"),
+                        ):
+                            r_tog = layout.card_fields.get(f"piece_sym_sync_{suffix}")
+                            if r_tog and r_tog.contains(px, py):
+                                return self.toggle_selected_link_flag(flag_attr)
+
                     pl = self._get_or_create_placement(first_pid)
                     has_target_bone = any(
                         (pl_i := self.doc.placements.get(pid)) is not None and bool(pl_i.target_bone)
@@ -1030,6 +1121,13 @@ class EditorController:
                                     pl_target.preset = preset_id
                                     pl_target.offset_3d = offset_p
                                     pl_target.euler_3d = euler_p
+                            self._sync_linked_pieces(
+                                self._ordered_selected_piece_ids(),
+                                sync_geometry=False,
+                                sync_placement=True,
+                                sync_props=False,
+                                sync_bands=False,
+                            )
                             self._record_doc_change(
                                 description=f"Apply 3D Placement Preset ({preset_id})",
                                 before_doc=before_doc,
@@ -1587,6 +1685,7 @@ class EditorController:
             session.current_cursor_world = event.world_pos
             if not session.numeric_buffer:
                 self._apply_cursor_transform(session, shift=bool(event.shift))
+                self._sync_modal_snapshot_nodes(session)
             self._update_transform_status_message(session)
             self.is_dirty = True
             return True
@@ -1662,11 +1761,200 @@ class EditorController:
                     return True
         return True
 
+    def _ordered_selected_piece_ids(self) -> list[str]:
+        """選択中ピースIDをアクティブ優先・決定的順序のリストとして返す."""
+        if not self.selection.piece_ids:
+            return []
+        active_pid = self.selection.get_active_piece_id()
+        ordered = sorted(pid for pid in self.selection.piece_ids if pid in self.doc.pieces)
+        if active_pid and active_pid in ordered:
+            ordered = [active_pid] + [pid for pid in ordered if pid != active_pid]
+        return ordered
+
+    def _sync_linked_pieces(
+        self,
+        piece_ids: Iterable[str],
+        *,
+        sync_geometry: bool = True,
+        sync_placement: bool = True,
+        sync_props: bool = True,
+        sync_bands: bool = True,
+        skip_if_both_in_set: bool = False,
+    ) -> None:
+        """変更されたピース群に対して対称リンク先の同期を実行する（重複・競合ガード付き）."""
+        if isinstance(piece_ids, set):
+            active_pid = self.selection.get_active_piece_id()
+            ordered_raw = sorted(piece_ids)
+            if active_pid and active_pid in piece_ids:
+                ordered_raw = [active_pid] + [pid for pid in ordered_raw if pid != active_pid]
+            pid_list = [pid for pid in ordered_raw if pid in self.doc.pieces]
+        else:
+            pid_list = [pid for pid in piece_ids if pid in self.doc.pieces]
+        if not pid_list:
+            return
+        pid_set = set(pid_list)
+        processed: set[str] = set()
+        for pid in pid_list:
+            if pid in processed:
+                continue
+            lk = find_link_for_piece(self.doc, pid)
+            if lk is None:
+                continue
+            other_pid = lk.other_piece_id(pid)
+            if skip_if_both_in_set and other_pid and other_pid in pid_set:
+                processed.add(pid)
+                processed.add(other_pid)
+                continue
+            target_pid = sync_piece_from_source(
+                self.doc,
+                pid,
+                sync_geometry=sync_geometry,
+                sync_placement=sync_placement,
+                sync_props=sync_props,
+                sync_bands=sync_bands,
+            )
+            processed.add(pid)
+            if target_pid:
+                processed.add(target_pid)
+
+    def _sync_modal_snapshot_nodes(self, session: TransformModalSession) -> None:
+        """モーダル変形セッション中のノード変更を対称リンク先へ反映する."""
+        if not session.snapshot.node_snapshots or (session.mode == "MOVE" and session.snapshot.piece_only_mode):
+            return
+        node_pids = list(dict.fromkeys(ns.piece_id for ns in session.snapshot.node_snapshots.values()))
+        self._sync_linked_pieces(
+            node_pids,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+            skip_if_both_in_set=True,
+        )
+
+    def create_symmetric_linked_piece(
+        self,
+        *,
+        mode: SymmetryMode = SymmetryMode.MIRROR_LR,
+    ) -> bool:
+        """単一選択ピースを基準に対称リンク付きの相方ピースを複製生成する."""
+        if len(self.selection.piece_ids) != 1:
+            return False
+        pid = next(iter(self.selection.piece_ids))
+        if pid not in self.doc.pieces:
+            return False
+        if find_link_for_piece(self.doc, pid) is not None:
+            self.status_message = trans("Piece is already symmetry-linked")
+            self.is_dirty = True
+            return False
+
+        before_doc = self.doc.clone()
+        res = create_linked_mirror_piece(self.doc, pid, mode=mode)
+        if res is None:
+            return False
+        new_piece, _ = res
+        self.selection.select_piece(new_piece.id)
+        desc = "Create Linked Mirror Piece (LR)" if mode == SymmetryMode.MIRROR_LR else "Create Linked Opposite Piece (FB)"
+        self._record_doc_change(description=desc, before_doc=before_doc)
+        self.status_message = f"{trans('Linked')}: {new_piece.name}"
+        self.is_dirty = True
+        return True
+
+    def link_selected_pieces(
+        self,
+        *,
+        mode: SymmetryMode = SymmetryMode.MIRROR_LR,
+    ) -> bool:
+        """選択中の2ピースを対称リンクで結ぶ."""
+        selected = self._ordered_selected_piece_ids()
+        if len(selected) != 2:
+            return False
+        pid_a, pid_b = selected[0], selected[1]
+        if find_link_for_piece(self.doc, pid_a) is not None or find_link_for_piece(self.doc, pid_b) is not None:
+            self.status_message = trans("Piece is already symmetry-linked")
+            self.is_dirty = True
+            return False
+
+        before_doc = self.doc.clone()
+        lk = link_existing_pieces(
+            self.doc,
+            piece_a_id=pid_a,
+            piece_b_id=pid_b,
+            mode=mode,
+        )
+        if lk is None:
+            return False
+        desc = "Link Pieces (LR)" if mode == SymmetryMode.MIRROR_LR else "Link Pieces (FB)"
+        self._record_doc_change(description=desc, before_doc=before_doc)
+        if lk.sync_shape:
+            self.status_message = trans("Linked symmetry (Shape + 3D + Seam)")
+        else:
+            self.status_message = trans("Linked 3D placement only (Topology mismatch)")
+        self.is_dirty = True
+        return True
+
+    def unlink_selected_pieces(self) -> bool:
+        """選択中ピースの対称リンクを解除する."""
+        if not self.selection.piece_ids:
+            return False
+        targets = [
+            pid for pid in self.selection.piece_ids
+            if find_link_for_piece(self.doc, pid) is not None
+        ]
+        if not targets:
+            return False
+        before_doc = self.doc.clone()
+        unlinked = False
+        for pid in targets:
+            if unlink_piece(self.doc, pid):
+                unlinked = True
+        if not unlinked:
+            return False
+        self._record_doc_change(description="Unlink Symmetry", before_doc=before_doc)
+        self.status_message = trans("Symmetry unlinked")
+        self.is_dirty = True
+        return True
+
+    def toggle_selected_link_flag(self, flag_name: str) -> bool:
+        """選択中ピースが所属する対称リンクの同期フラグを切り替える."""
+        if flag_name not in ("sync_shape", "sync_placement", "sync_seams"):
+            return False
+        sel_pids = self._ordered_selected_piece_ids()
+        ui_state, lk = resolve_selection_symmetry_ui_state(self.doc, sel_pids)
+        if ui_state != "LINKED" or lk is None or not sel_pids:
+            return False
+        pid = sel_pids[0]
+        new_val = not bool(getattr(lk, flag_name))
+        before_doc = self.doc.clone()
+        if new_val and flag_name in ("sync_shape", "sync_seams"):
+            if not try_enable_link_topology_sync(self.doc, lk):
+                self.status_message = trans("Cannot enable sync: piece topologies do not match")
+                self.is_dirty = True
+                return False
+        setattr(lk, flag_name, new_val)
+        if new_val:
+            sync_piece_from_source(
+                self.doc,
+                pid,
+                sync_geometry=(flag_name == "sync_shape"),
+                sync_placement=(flag_name == "sync_placement"),
+                sync_props=(flag_name == "sync_shape"),
+                sync_bands=(flag_name == "sync_shape"),
+            )
+            if flag_name == "sync_seams":
+                for sid in list(self.doc.seams.keys()):
+                    seam_obj = self.doc.seams.get(sid)
+                    if seam_obj and any(er.piece_id == pid for er in seam_obj.iter_unique_edge_ranges()):
+                        sync_seam_created(self.doc, sid)
+        self._record_doc_change(description=f"Toggle {flag_name}", before_doc=before_doc)
+        self.is_dirty = True
+        return True
+
     def _reapply_modal_transform(self, session: TransformModalSession, *, shift: bool) -> None:
         if session.numeric_buffer:
             self._apply_numeric_transform(session)
         else:
             self._apply_cursor_transform(session, shift=shift)
+        self._sync_modal_snapshot_nodes(session)
 
     def _apply_cursor_transform(self, session: TransformModalSession, *, shift: bool) -> None:
         if session.mode == "MOVE":
@@ -1809,6 +2097,7 @@ class EditorController:
                 return
             finalize_scale_orientation(self.doc, session.snapshot, sx=sx, sy=sy)
 
+        self._sync_modal_snapshot_nodes(session)
         self.transform_session = None
         self.status_message = ""
         self.history.commit_transaction(self.doc)
@@ -1888,6 +2177,7 @@ class EditorController:
             found = self._find_single_selected_node()
             if found:
                 _, path, idx, nd = found
+                found_piece = found[0]
                 try:
                     val_m = parse_length_input(self.editing_buffer.strip(), default_unit="cm")
                     val_m = max(-2.0, min(2.0, float(val_m)))
@@ -1902,6 +2192,13 @@ class EditorController:
                     else:
                         base_h = nd.out_handle if nd.out_handle is not None else (0.0, 0.0)
                         nd.out_handle = (val_m, base_h[1]) if self.editing_field.endswith("_x") else (base_h[0], val_m)
+                    self._sync_linked_pieces(
+                        [found_piece.id],
+                        sync_geometry=True,
+                        sync_placement=False,
+                        sync_props=False,
+                        sync_bands=False,
+                    )
                     self._record_doc_change(
                         description=f"Edit {self.editing_field}",
                         before_doc=before_doc,
@@ -2051,6 +2348,13 @@ class EditorController:
                             from .geometry import point_at_arc_length
                             _, target_t = point_at_arc_length(target_seg, s_m)
                             if self.doc.move_notch(nid, target_t):
+                                self._sync_linked_pieces(
+                                    [notch.piece_id],
+                                    sync_geometry=True,
+                                    sync_placement=False,
+                                    sync_props=False,
+                                    sync_bands=False,
+                                )
                                 self._record_doc_change(
                                     description="Edit Notch Distance",
                                     before_doc=before_doc,
@@ -2065,6 +2369,13 @@ class EditorController:
                             if ratio_f > 1.0:
                                 ratio_f /= 100.0
                             if self.doc.move_notch(nid, ratio_f):
+                                self._sync_linked_pieces(
+                                    [notch.piece_id],
+                                    sync_geometry=True,
+                                    sync_placement=False,
+                                    sync_props=False,
+                                    sync_bands=False,
+                                )
                                 self._record_doc_change(
                                     description="Edit Notch Ratio",
                                     before_doc=before_doc,
@@ -2169,6 +2480,14 @@ class EditorController:
                 except ValueError:
                     pass
         if modified:
+            is_prop_edit = self.editing_field in ("target_edge_length", "layer_id")
+            self._sync_linked_pieces(
+                self._ordered_selected_piece_ids(),
+                sync_geometry=False,
+                sync_placement=not is_prop_edit,
+                sync_props=is_prop_edit,
+                sync_bands=False,
+            )
             self._record_doc_change(
                 description=f"Edit {self.editing_field}",
                 before_doc=before_doc,
@@ -2204,10 +2523,19 @@ class EditorController:
 
         before_doc = self.doc.clone()
         new_roles: list[PathRole] = []
-        for _, _, path in target_paths:
+        affected_pids: list[str] = []
+        for pid_t, _, path in target_paths:
             path.role = PathRole.HOLE if path.role == PathRole.INTERNAL else PathRole.INTERNAL
             new_roles.append(path.role)
+            affected_pids.append(pid_t)
 
+        self._sync_linked_pieces(
+            affected_pids,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+        )
         self._record_doc_change(
             description="Toggle Internal Line / Hole",
             before_doc=before_doc,
@@ -2240,11 +2568,20 @@ class EditorController:
 
         before_doc = self.doc.clone()
         modified = False
-        for sid in target_seam_ids:
+        handled_sids: set[str] = set()
+        for sid in sorted(target_seam_ids):
+            if sid in handled_sids:
+                continue
             seam = self.doc.seams.get(sid)
             if seam:
                 seam.reverse = not seam.reverse
                 modified = True
+                handled_sids.add(sid)
+                sync_seam_updated(self.doc, sid)
+                for lk in self.doc.symmetry_links.values():
+                    partner_sid = lk.resolve_other_id("seam", sid)
+                    if partner_sid:
+                        handled_sids.add(partner_sid)
 
         if modified:
             self._record_doc_change(
@@ -2262,11 +2599,20 @@ class EditorController:
         clamped = max(0.05, min(5.0, float(shrink)))
         before_doc = self.doc.clone()
         modified = False
+        handled_sids: set[str] = set()
         for sid in self.selection.seam_ids:
+            if sid in handled_sids:
+                continue
             seam = self.doc.seams.get(sid)
             if seam and abs(float(seam.shrink) - clamped) > 1e-6:
                 seam.shrink = clamped
                 modified = True
+                handled_sids.add(sid)
+                sync_seam_updated(self.doc, sid)
+                for lk in self.doc.symmetry_links.values():
+                    partner_sid = lk.resolve_other_id("seam", sid)
+                    if partner_sid:
+                        handled_sids.add(partner_sid)
         if not modified:
             return False
         self._record_doc_change(description="Set Seam Shrink", before_doc=before_doc)
@@ -2310,6 +2656,13 @@ class EditorController:
                     ))
                     added = True
             if added:
+                self._sync_linked_pieces(
+                    [er.piece_id for er in existing.edge_ranges],
+                    sync_geometry=False,
+                    sync_placement=False,
+                    sync_props=False,
+                    sync_bands=True,
+                )
                 self._record_doc_change(description="Extend Elastic Band", before_doc=before_doc)
                 self.is_dirty = True
             return existing
@@ -2329,6 +2682,13 @@ class EditorController:
             enabled=enabled,
             color=color,
         )
+        self._sync_linked_pieces(
+            [er.piece_id for er in unique_ranges],
+            sync_geometry=False,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=True,
+        )
         self._record_doc_change(description="Add Elastic Band", before_doc=before_doc)
         self.status_message = f"{trans('Elastic')}: {band.name}"
         self.is_dirty = True
@@ -2346,8 +2706,21 @@ class EditorController:
         if not band_ids:
             return False
         before_doc = self.doc.clone()
+        affected_pids = [
+            er.piece_id
+            for bid in band_ids
+            if (band := self.doc.elastic_bands.get(bid)) is not None
+            for er in band.edge_ranges
+        ]
         for bid in band_ids:
             self.doc.delete_elastic_band(bid)
+        self._sync_linked_pieces(
+            affected_pids,
+            sync_geometry=False,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=True,
+        )
         self._record_doc_change(description="Remove Elastic Band", before_doc=before_doc)
         self.is_dirty = True
         return True
@@ -2412,6 +2785,13 @@ class EditorController:
             modified = True
         if not modified:
             return False
+        self._sync_linked_pieces(
+            [er.piece_id for er in band.edge_ranges],
+            sync_geometry=False,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=True,
+        )
         self._record_doc_change(description="Update Elastic Band", before_doc=before_doc)
         self.is_dirty = True
         return True
@@ -2438,6 +2818,13 @@ class EditorController:
         if not modified:
             return False
 
+        self._sync_linked_pieces(
+            self._ordered_selected_piece_ids(),
+            sync_geometry=False,
+            sync_placement=True,
+            sync_props=False,
+            sync_bands=False,
+        )
         self._record_doc_change(
             description="Rotate Pattern Up",
             before_doc=before_doc,
@@ -2459,8 +2846,17 @@ class EditorController:
             else SeamRouting.DIRECT
         )
         has_any_bone = False
+        handled_sids: set[str] = set()
         for seam in target_seams:
+            if seam.id in handled_sids:
+                continue
             seam.routing = new_routing
+            handled_sids.add(seam.id)
+            sync_seam_updated(self.doc, seam.id)
+            for lk in self.doc.symmetry_links.values():
+                partner_sid = lk.resolve_other_id("seam", seam.id)
+                if partner_sid:
+                    handled_sids.add(partner_sid)
             pl_a = self.doc.placements.get(seam.a.piece_id)
             pl_b = self.doc.placements.get(seam.b.piece_id)
             if (pl_a and pl_a.target_bone) or (pl_b and pl_b.target_bone):
@@ -2511,12 +2907,21 @@ class EditorController:
 
         # 1. ノッチ削除（ノッチ選択時はノッチのみを削除し、ピース本体は削除しない）
         if self.selection.notch_ids:
+            affected_notch_pids: list[str] = []
             for nid in list(self.selection.notch_ids):
                 if nid in self.doc.notches:
+                    affected_notch_pids.append(self.doc.notches[nid].piece_id)
                     del self.doc.notches[nid]
                     modified = True
             self.selection.notch_ids.clear()
             if modified:
+                self._sync_linked_pieces(
+                    affected_notch_pids,
+                    sync_geometry=True,
+                    sync_placement=False,
+                    sync_props=False,
+                    sync_bands=False,
+                )
                 self.history.record_change(
                     description="Delete Notch",
                     before_doc=before_doc,
@@ -2530,6 +2935,7 @@ class EditorController:
             for sid in list(self.selection.seam_ids):
                 if sid in self.doc.seams:
                     del self.doc.seams[sid]
+                    sync_seam_deleted(self.doc, sid)
                     modified = True
             self.selection.seam_ids.clear()
             if modified:
@@ -2544,6 +2950,7 @@ class EditorController:
         # 3. ノード削除（ノード選択時はノードのみを削除し、ピース本体は削除しない）
         if self.selection.node_ids:
             deleted_node_ids: set[str] = set()
+            affected_node_pids: list[str] = []
             affected_prev_segments: set[tuple[str, str, str]] = set()
             for nid in list(self.selection.node_ids):
                 for piece in self.doc.pieces.values():
@@ -2560,6 +2967,7 @@ class EditorController:
                         path.nodes = [n for n in path.nodes if n.id != nid]
                         if len(path.nodes) < orig_len:
                             deleted_node_ids.add(nid)
+                            affected_node_pids.append(piece.id)
                             modified = True
 
             # 削除されたノードおよび終点側だった直前セグメントを参照するノッチ、および縫合を除去
@@ -2581,6 +2989,7 @@ class EditorController:
                 ]
                 for sid in dead_seams:
                     del self.doc.seams[sid]
+                    sync_seam_deleted(self.doc, sid)
 
                 for bid, eb in list(self.doc.elastic_bands.items()):
                     eb.edge_ranges = [
@@ -2592,6 +3001,14 @@ class EditorController:
 
             self.selection.node_ids.clear()
             if modified:
+                self._sync_linked_pieces(
+                    affected_node_pids,
+                    sync_geometry=True,
+                    sync_placement=False,
+                    sync_props=False,
+                    sync_bands=True,
+                    skip_if_both_in_set=True,
+                )
                 self.history.record_change(
                     description="Delete Node",
                     before_doc=before_doc,
@@ -2717,6 +3134,7 @@ class EditorController:
                 ]
                 for sid in dead_seams:
                     del self.doc.seams[sid]
+                    sync_seam_deleted(self.doc, sid)
                 for s in self.doc.seams.values():
                     for s_er in s.iter_unique_edge_ranges():
                         new_p = remapped_edge_path.get(
@@ -2744,6 +3162,13 @@ class EditorController:
 
                 self.selection.edge_ranges.clear()
                 if modified:
+                    self._sync_linked_pieces(
+                        [pid for pid, _ in internal_segs.keys()],
+                        sync_geometry=True,
+                        sync_placement=False,
+                        sync_props=False,
+                        sync_bands=True,
+                    )
                     self.history.record_change(
                         description="Delete Internal Edge",
                         before_doc=before_doc,
@@ -2766,6 +3191,7 @@ class EditorController:
                     ]
                     for sid in dead_sids:
                         del self.doc.seams[sid]
+                        sync_seam_deleted(self.doc, sid)
                     for nid in [nid for nid, n in self.doc.notches.items() if n.piece_id == pid]:
                         del self.doc.notches[nid]
                     for aid in [aid for aid, a in self.doc.anchors.items() if a.piece_id == pid]:
@@ -2774,6 +3200,7 @@ class EditorController:
                     modified = True
             self.selection.piece_ids.clear()
             if modified:
+                prune_broken_links(self.doc)
                 self.history.record_change(
                     description="Delete Piece",
                     before_doc=before_doc,
@@ -2822,6 +3249,13 @@ class EditorController:
         self.selection.clear()
         for pid, nid in inserted:
             self.selection.select_node(pid, nid, add=True)
+        self._sync_linked_pieces(
+            [pid for pid, _ in inserted],
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=True,
+        )
         desc = "Subdivide Edge" if len(inserted) == 1 else "Subdivide Edges"
         self._record_doc_change(
             description=desc,
@@ -2837,8 +3271,21 @@ class EditorController:
     def align_selected_nodes(self, *, axis: str, mode: str) -> bool:
         """選択中の複数頂点をワールド座標 X / Y で整列し履歴に記録する."""
         before_doc = self.doc.clone()
+        affected_pids = [
+            pid
+            for pid, piece in self.doc.pieces.items()
+            if any(nd.id in self.selection.node_ids for path in piece.paths.values() for nd in path.nodes)
+        ]
         if not apply_node_alignment(self.doc, self.selection, axis=axis, mode=mode):
             return False
+        self._sync_linked_pieces(
+            affected_pids,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+            skip_if_both_in_set=True,
+        )
         axis_u = axis.upper()
         mode_u = mode.upper()
         self._record_doc_change(
@@ -2885,6 +3332,13 @@ class EditorController:
         pid, er = resolved
         before_doc = self.doc.clone()
         if self.doc.unfold_piece_along_edge(er):
+            self._sync_linked_pieces(
+                [pid],
+                sync_geometry=True,
+                sync_placement=False,
+                sync_props=False,
+                sync_bands=True,
+            )
             self.selection.clear()
             self.selection.select_piece(pid)
             self._record_doc_change(
@@ -2902,7 +3356,7 @@ class EditorController:
             return False
         _, er = resolved
         before_doc = self.doc.clone()
-        new_piece = self.doc.mirror_duplicate_across_edge(er, create_seam=True)
+        new_piece = self.doc.mirror_duplicate_across_edge(er, create_seam=True, link=True)
         if new_piece:
             self.selection.clear()
             self.selection.select_piece(new_piece.id)
@@ -3092,6 +3546,14 @@ class EditorController:
             if self.doc.flip_piece(pid, direction=direction):
                 modified = True
         if modified:
+            self._sync_linked_pieces(
+                self._ordered_selected_piece_ids(),
+                sync_geometry=True,
+                sync_placement=(direction == "HORIZONTAL"),
+                sync_props=False,
+                sync_bands=False,
+                skip_if_both_in_set=True,
+            )
             desc = "Flip Piece Horizontal" if direction == "HORIZONTAL" else "Flip Piece Vertical"
             self._record_doc_change(
                 description=desc,
@@ -3170,6 +3632,13 @@ class EditorController:
         )
 
         if ok:
+            self._sync_linked_pieces(
+                [dst_piece.id],
+                sync_geometry=True,
+                sync_placement=False,
+                sync_props=False,
+                sync_bands=False,
+            )
             mode_desc = f"{self.shape_match_mode}"
             if self.shape_match_apply_endpoint_offset:
                 mode_desc += f", {trans('Offset')}"
@@ -3226,7 +3695,9 @@ class EditorController:
 
         before_doc = self.doc.clone()
         modified = False
+        affected_pids: list[str] = []
         for sid, side in target_seams:
+            seam_obj = self.doc.seams.get(sid)
             ok = self.doc.match_seam_shape_and_length(
                 sid,
                 source_side=side,
@@ -3239,7 +3710,18 @@ class EditorController:
             logger.debug(f"[Pattern] match_seam_shape_and_length: sid={sid}, side={side} -> ok={ok}")
             if ok:
                 modified = True
+                if seam_obj is not None:
+                    dst_chain = seam_obj.effective_b() if side.upper() == "A" else seam_obj.effective_a()
+                    for d_er in dst_chain:
+                        affected_pids.append(d_er.piece_id)
         if modified:
+            self._sync_linked_pieces(
+                affected_pids,
+                sync_geometry=True,
+                sync_placement=False,
+                sync_props=False,
+                sync_bands=False,
+            )
             self.status_message = trans("Seam shape matched")
             self._record_doc_change(
                 description="Match Seam Shape",

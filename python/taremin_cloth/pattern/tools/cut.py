@@ -20,6 +20,8 @@ from ..geometry import (
     split_cubic_bezier,
 )
 from ..ids import new_id
+from ..symmetry import unlink_piece
+from ...i18n import trans
 from .base import BaseTool
 
 if TYPE_CHECKING:
@@ -166,6 +168,8 @@ class CutTool(BaseTool):
                 idx1 = hit1.seg_idx
 
                 before_doc = Document.from_json(doc.to_json())
+                if unlink_piece(doc, piece.id):
+                    controller.status_message = trans("Unlinked symmetry before cut")
 
                 # 新規ノードの生成（ベジェハンドルの保持）
                 out_h_cut0_a = (hit0.right_ctrls[1][0] - hit0.pt[0], hit0.right_ctrls[1][1] - hit0.pt[1]) if hit0.is_curved else None

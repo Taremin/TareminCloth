@@ -89,7 +89,19 @@ flowchart TD
 
 縫合の選択カードでは、通常の向き反転・長さ合わせに加えて `Shrink`（`Seam.shrink`：目標縫合長倍率）をインライン数値編集できる。また、外周辺の選択カードからは `[Add Elastic Band]` / `[Remove Elastic Band]` トグル（またはコントローラの `add_elastic_band_from_selection`）で型紙連動の伸縮バンド (`ElasticBand`) を生成・解除し、対象名・目標倍率 (`scale`)・剛性倍率 (`stiffness_multiplier`)・段階収縮率 (`shrink_rate`)・縫合完了待機閾値 (`wait_sewing_closure`) を設定可能である。
 
-### 3.6 現在未実装の機能とワークフロー上の正規回避策
+### 3.6 ピース対称ライブリンク（左右鏡像・前後対向）
+
+2つのピースをライブ連動させる対称リンク（`PieceLink`）により、2D形状・ノッチ・内部線・ダーツ・3D配置・対称縫合・伸縮バンドを同期編集できる。詳細は [symmetry.py](../python/taremin_cloth/pattern/symmetry.py) を参照。
+
+- **モード**: `SymmetryMode.MIRROR_LR`（左右鏡像）と `SymmetryMode.OPPOSITE_FB`（前後対向）。同期フラグ `sync_shape` / `sync_placement` / `sync_seams` を個別に切り替え可能で、2Dキャンバス上のピース位置（`Piece.transform`）自体は独立移動できる。
+- **作成・管理API**:
+  - `EditorController.create_symmetric_linked_piece(mode=...)`（単一選択ピースからリンク付き複製を作成）
+  - `EditorController.link_selected_pieces(mode=...)`（2ピースを後付けリンク。トポロジ一致時は全同期、不一致時は `sync_shape=False` として3D配置のみ同期）
+  - `EditorController.unlink_selected_pieces()` / `EditorController.toggle_selected_link_flag(flag_name)`
+  - UI操作 `mirror_duplicate_selected()`（`Shift+U`）は既定で左右対称リンク付き（`link=True`）で複製する（低レベルAPI `Document.mirror_duplicate_across_edge` の既定値 `link=False` は後方互換のため維持）。
+- **縫合連動と切断時の安全解除**: ペアピース同士に関わる新規縫合（`SewTool`）・向き反転・`shrink`・`routing`・削除は対称シームへ自動連動する（ペア間を結ぶ中心縫合や未リンク単一ピースとの縫合は重複複製しない）。なお、`CutTool` でリンク済みピースを切断する場合はトポロジ破綻を防ぐため切断前に自動で対称リンクを解除する。
+
+### 3.7 現在未実装の機能とワークフロー上の正規回避策
 
 衣服制作ワークフローで確認されたパターンエディタの未実装項目と、スクリプトおよび手動運用での回避方針は次のとおりである（CLI 検証を実行すると `scratch/pattern_workflow_showcase/gap_report.md` へ詳細レポートが出力される）。
 

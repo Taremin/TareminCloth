@@ -610,10 +610,13 @@ def sync_proxy_objects_to_document(
     import bpy
 
     modified = False
+    changed_pids: list[str] = []
+    obj_by_piece_id: dict[str, Any] = {}
     for obj in context.scene.objects:
         piece_id = obj.get("taremin_piece_id")
         if not piece_id or piece_id not in doc.pieces:
             continue
+        obj_by_piece_id[piece_id] = obj
 
         placement = doc.placements.get(piece_id)
         if not placement:
@@ -627,6 +630,43 @@ def sync_proxy_objects_to_document(
             placement.offset_3d = loc
             placement.euler_3d = rot
             modified = True
+            changed_pids.append(piece_id)
+
+    if changed_pids:
+        from .symmetry import find_link_for_piece, sync_piece_from_source
+        changed_set = set(changed_pids)
+        processed: set[str] = set()
+        for pid in changed_pids:
+            if pid in processed:
+                continue
+            lk = find_link_for_piece(doc, pid)
+            if lk is None:
+                continue
+            partner_id = lk.other_piece_id(pid)
+            if partner_id and partner_id in changed_set:
+                processed.add(pid)
+                processed.add(partner_id)
+                continue
+            target_id = sync_piece_from_source(
+                doc,
+                pid,
+                sync_geometry=False,
+                sync_placement=True,
+                sync_props=False,
+                sync_bands=False,
+            )
+            if target_id and lk.sync_placement and target_id in doc.placements and target_id in obj_by_piece_id:
+                pl_t = doc.placements[target_id]
+                t_obj = obj_by_piece_id[target_id]
+                t_obj.location.x = float(pl_t.offset_3d[0])
+                t_obj.location.y = float(pl_t.offset_3d[1])
+                t_obj.location.z = float(pl_t.offset_3d[2])
+                t_obj.rotation_euler.x = float(pl_t.euler_3d[0])
+                t_obj.rotation_euler.y = float(pl_t.euler_3d[1])
+                t_obj.rotation_euler.z = float(pl_t.euler_3d[2])
+            processed.add(pid)
+            if target_id:
+                processed.add(target_id)
 
     return modified
 

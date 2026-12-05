@@ -12,6 +12,7 @@ from ..document import Document, Node, NodeKind, Path, PathRole
 from ..geometry import point_in_polygon
 from ..ids import new_id
 from ..session import compute_snap
+from ..symmetry import sync_piece_from_source
 from .base import BaseTool
 
 if TYPE_CHECKING:
@@ -190,6 +191,14 @@ class InternalLineTool(BaseTool):
             closed=closed,
         )
         piece.paths[path_id] = internal_path
+        sync_piece_from_source(
+            controller.doc,
+            piece.id,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+        )
 
         controller.history.record_change(
             description="Add Closed Internal Path" if closed else "Add Internal Line",

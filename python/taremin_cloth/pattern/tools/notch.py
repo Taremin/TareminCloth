@@ -12,6 +12,7 @@ from ..document import Notch, NotchKind, NotchSnapResult
 from ..ids import new_id
 from ..selection import HitResult, HitTargetKind, hit_test
 from ..session import NotchPreviewState
+from ..symmetry import sync_piece_from_source
 from .base import BaseTool
 
 if TYPE_CHECKING:
@@ -85,6 +86,14 @@ class NotchTool(BaseTool):
             width=0.004,  # 4mm
         )
         controller.doc.notches[notch_id] = notch
+        sync_piece_from_source(
+            controller.doc,
+            hit.piece_id,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=False,
+        )
 
         # 作成したノッチを選択状態にする
         controller.selection.select_notch(hit.piece_id, notch_id)

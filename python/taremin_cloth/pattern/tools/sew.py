@@ -9,6 +9,7 @@ from ..document import Document, EdgeRange, Seam, SeamMode
 from ..ids import new_id
 from ..placement import evaluate_seam_3d_reverse
 from ..selection import HitResult, HitTargetKind, hit_test
+from ..symmetry import sync_seam_created
 from .base import BaseTool
 
 if TYPE_CHECKING:
@@ -265,6 +266,7 @@ class SewTool(BaseTool):
             mode=SeamMode.CHAIN if is_chain else SeamMode.SEGMENT,
         )
         controller.doc.seams[seam_id] = seam
+        sync_seam_created(controller.doc, seam_id)
 
         controller.history.record_change(
             description="Add Seam",

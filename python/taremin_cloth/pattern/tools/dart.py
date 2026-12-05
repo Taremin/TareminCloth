@@ -13,6 +13,7 @@ from ..document import EdgeRange, Node, NodeKind, Piece, Seam
 from ..geometry import arc_length_at_t, build_arc_table, point_at_arc_length, split_cubic_bezier
 from ..ids import new_id
 from ..selection import HitTargetKind, hit_test
+from ..symmetry import sync_piece_from_source
 from ..units import format_cm, m_to_cm
 from ...i18n import trans
 from .base import BaseTool
@@ -384,6 +385,14 @@ class DartTool(BaseTool):
             reverse=True,
         )
         controller.doc.seams[seam_id] = dart_seam
+        sync_piece_from_source(
+            controller.doc,
+            piece.id,
+            sync_geometry=True,
+            sync_placement=False,
+            sync_props=False,
+            sync_bands=True,
+        )
 
         controller.history.record_change(
             description="Add Dart",

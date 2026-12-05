@@ -13,6 +13,7 @@ from .document import Document, NodeKind, NotchKind, NotchSnapKind, PathRole, Se
 from .editor import EditorController
 from .placement import is_seam_likely_twisted_3d
 from .session import EdgePointPreviewState, NotchPreviewState
+from .symmetry import SymmetryMode, find_link_for_piece, resolve_selection_symmetry_ui_state
 from .geometry import (
     build_arc_table,
     evaluate_cubic,
@@ -453,6 +454,78 @@ def _append_node_kind_buttons_commands(
         ))
 
 
+def _append_piece_symmetry_buttons_commands(
+    commands: list[DrawCommand],
+    card_fields: dict[str, Any],
+    *,
+    doc: Document,
+    piece_ids: list[str],
+    theme: ThemeColors,
+) -> None:
+    """ピース選択カード用の対称リンクアクション・トグルボタングループを描画する."""
+    def _draw_btn(rect: Any, label: str, *, active: bool = False, danger: bool = False) -> None:
+        if danger:
+            bg = (0.42, 0.22, 0.24, 0.92)
+            bd = (0.80, 0.40, 0.42, 0.95)
+        elif active:
+            bg = (0.22, 0.45, 0.58, 0.95)
+            bd = (0.35, 0.85, 1.0, 1.0)
+        else:
+            bg = (0.22, 0.25, 0.30, 0.90)
+            bd = (0.38, 0.45, 0.55, 0.95)
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.RECT,
+            color=bg,
+            points=[(rect.x, rect.y), (rect.right, rect.top)],
+            filled=True,
+        ))
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.RECT,
+            color=bd,
+            points=[(rect.x, rect.y), (rect.right, rect.top)],
+            filled=False,
+            width=1.2 if active else 1.0,
+        ))
+        commands.append(DrawCommand(
+            kind=DrawCommandKind.TEXT,
+            color=theme.hud_text,
+            points=[(rect.x + 5.0, rect.y + 3.0)],
+            text=label,
+            font_size=10,
+        ))
+
+    ui_state, active_link = resolve_selection_symmetry_ui_state(doc, piece_ids)
+    if ui_state == "CAN_DUP":
+        r_l = card_fields.get("piece_sym_action_left")
+        r_r = card_fields.get("piece_sym_action_right")
+        if r_l:
+            _draw_btn(r_l, trans("Sym Dup LR"))
+        if r_r:
+            _draw_btn(r_r, trans("Sym Dup FB"))
+        return
+    if ui_state == "CAN_LINK":
+        r_l = card_fields.get("piece_sym_action_left")
+        r_r = card_fields.get("piece_sym_action_right")
+        if r_l:
+            _draw_btn(r_l, trans("Link LR"))
+        if r_r:
+            _draw_btn(r_r, trans("Link FB"))
+        return
+
+    if ui_state == "LINKED" and active_link is not None:
+        r_un = card_fields.get("piece_sym_unlink")
+        if r_un:
+            _draw_btn(r_un, trans("Unlink"), danger=True)
+        for key_suffix, flag_attr, lbl in (
+            ("shape", "sync_shape", trans("Shape")),
+            ("placement", "sync_placement", trans("3D")),
+            ("seams", "sync_seams", trans("Seam")),
+        ):
+            r_tog = card_fields.get(f"piece_sym_sync_{key_suffix}")
+            if r_tog:
+                _draw_btn(r_tog, lbl, active=bool(getattr(active_link, flag_attr)))
+
+
 def build_render_commands(
     doc: Document,
     controller: EditorController,
@@ -544,10 +617,26 @@ def build_render_commands(
         ))
 
     # 2. ピースの面塗りつぶし・輪郭線・ノード
+    linked_partner_ids: set[str] = set()
+    for sel_pid in controller.selection.piece_ids:
+        lk = find_link_for_piece(doc, sel_pid)
+        if lk is not None:
+            partner_id = lk.other_piece_id(sel_pid)
+            if partner_id and partner_id not in controller.selection.piece_ids:
+                linked_partner_ids.add(partner_id)
+
     for piece_id, piece in doc.pieces.items():
         is_piece_selected = controller.selection.is_piece_selected(piece_id)
-        fill_col = th.piece_fill_selected if is_piece_selected else th.piece_fill
-        outline_col = th.piece_outline_selected if is_piece_selected else th.piece_outline
+        is_linked_partner = piece_id in linked_partner_ids
+        if is_piece_selected:
+            fill_col = th.piece_fill_selected
+            outline_col = th.piece_outline_selected
+        elif is_linked_partner:
+            fill_col = th.piece_fill_linked
+            outline_col = th.piece_outline_linked
+        else:
+            fill_col = th.piece_fill
+            outline_col = th.piece_outline
 
         # ピース外周のポリゴン塗りつぶし (ベジェ曲線サンプリング対応)
         outer_path = piece.paths.get(piece.outer_path_id)
@@ -563,6 +652,22 @@ def build_render_commands(
                 points=s_poly_pts,
                 filled=True,
             ))
+
+            piece_lk = find_link_for_piece(doc, piece_id)
+            if piece_lk is not None and sampled_outline:
+                xs_lk = [pt[0] for pt in sampled_outline]
+                ys_lk = [pt[1] for pt in sampled_outline]
+                cx_lk = sum(xs_lk) / len(xs_lk)
+                cy_lk = sum(ys_lk) / len(ys_lk)
+                s_badge = view.world_to_screen(piece.transform.transform_point((cx_lk, cy_lk)))
+                badge_txt = "[LR]" if piece_lk.mode == SymmetryMode.MIRROR_LR else "[FB]"
+                commands.append(DrawCommand(
+                    kind=DrawCommandKind.TEXT,
+                    color=th.piece_outline_linked,
+                    points=[(s_badge[0] + 6.0, s_badge[1] + 6.0)],
+                    text=badge_txt,
+                    font_size=10,
+                ))
 
             # ボーン追従配置ピースには2D上の「ボーン上方向 (+ez)」矢印インジケーターを描画
             pl = doc.placements.get(piece.id)
@@ -1221,6 +1326,22 @@ def build_render_commands(
                 )
             elif len(nodes_info) >= 2:
                 _append_align_buttons_commands(commands, layout.card_fields, theme=th)
+
+        # ピース選択カード用 対称リンクボタングループ描画
+        if (
+            controller.active_tool_name != "DART"
+            and not controller.selection.notch_ids
+            and not controller.selection.seam_ids
+            and not controller.selection.edge_ranges
+            and len(controller.selection.piece_ids) >= 1
+        ):
+            _append_piece_symmetry_buttons_commands(
+                commands,
+                layout.card_fields,
+                doc=doc,
+                piece_ids=controller._ordered_selected_piece_ids(),
+                theme=th,
+            )
 
         y_cursor = layout.info_card.top - 20.0
         for line in card_lines:
